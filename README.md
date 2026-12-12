@@ -1,12 +1,20 @@
-<p align="center"><a href="https://mottopanikeiku.github.io/bitbound-quantization-quest/"><img alt="The Bitbound title screen over the lighthouse island at dusk" src="assets/title.webp" width="720"></a></p>
-
 # Bitbound
 
-Bitbound is a pixel-art RPG about quantization that you can [play in the browser](https://mottopanikeiku.github.io/bitbound-quantization-quest/) with a keyboard or a phone. Every spell is a grid: you pick a bit width and a range and lock it, the enemy's numbers snap to the nearest levels, and the closer they land to where they started, the harder the spell hits.
+[Play in your browser](https://mottopanikeiku.github.io/bitbound-quantization-quest/) · Keyboard or touch · Saves stay in this browser
 
-![Locking a 4-bit grid in a battle against Nib, the first guardian](assets/battle.gif)
+In this pixel-art RPG, you cast spells by snapping a creature’s numbers to a grid. That’s quantization. The closer the fit, the harder you hit. More bits buy more levels but leave fewer bytes for the next spell.
 
-White dots are the true values, red tethers show the rounding error and orange dots got clipped. Every cast costs bytes, so the byte budget is your mana bar: more bits make a better spell and leave less for the next turn. Between casts you can time a guard against the enemy's attack, brace to win bytes back, or use TUNE and SCAN (both free) to look at what went wrong.
+**Try this against Nib.** Choose **SNAP**. Hold Shift (STEADY on touch) to slow the moving bracket. Press Enter (A) when it just covers the white dots. A tighter range puts levels closer together, but dots beyond the edges turn orange.
+
+![Locking Nib’s 4-bit grid, then pressing ↓ on the result to inspect a dot and its error](assets/battle.gif)
+
+**Follow one dot.** Press ↑ or ↓ on the result to inspect the largest error in that row. The lens shows **input → code → rebuilt**. Error is *rebuilt minus input*: a negative error means the rebuilt value is lower. With Balance, the grid takes a rescaled activation or weight as its input.
+
+Use ↑↓ to move between dots and ←→ to switch rows. Esc (B) closes the lens; Enter (A) continues the battle.
+
+Missed the result? Choose **SCAN** on your next turn, press → for **Last snap**, then Enter (A) to inspect it. SCAN and TUNE are free. GUARD spends a turn to brace and recover 12 bytes.
+
+Move with WASD or the arrows, run with Shift, open the Journal with J and toggle music with M. Phones get an on-screen pad.
 
 ## The island
 
@@ -28,15 +36,13 @@ The tensors are small hand-made examples rather than weights from a real model, 
 
 ## Development
 
-You need Node 22.12 or newer to run it locally:
+With Node 22.12 or newer:
 
 ```sh
 npm ci
 npm run dev
 ```
 
-`npm test` runs the game-logic tests and `npm run build` makes the production bundle. In dev, `?battle=nib` drops you straight into the first fight.
+Append `?battle=nib&nosave` to the dev URL to try the first fight without writing a save. `npm test` runs the game-logic tests; `npm run build` creates the production bundle.
 
-You move with WASD or the arrows, confirm with Enter or Space, run with Shift, open the Journal with J and toggle music with M. Phones get an on-screen pad instead, and saves stay in the browser.
-
-The game is plain JavaScript, Canvas and Web Audio, its sprites, tiles, pixel font and music are all generated in code, and it is [MIT licensed](LICENSE).
+The sprites, tiles, pixel font and music are generated in JavaScript with Canvas and Web Audio. [MIT license](LICENSE).

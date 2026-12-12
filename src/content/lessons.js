@@ -44,7 +44,7 @@ export const LESSONS = {
       '*Tide Gauge* shows past calm and storm waves, never the hidden wave about to hit.',
       'Brine keeps a fixed ±2.4 ruler; your last lock stays visible as the forecast changes.',
       'Use a tighter range for calm and a wider one for storms; widening also makes steps coarser.',
-      '"90% of past calm values fit" describes old samples, not a guarantee about the next wave.',
+      '*SCAN* shows how many past samples fit; that count is not a guarantee about the next wave.',
     ],
     formula: 's = r/(2^(b-1)-1); unclipped error <= s/2',
     real: 'Static activation quantization chooses ranges from sample inputs before inference, without retraining. Dynamic quantization computes activation parameters during inference instead.',
@@ -342,6 +342,7 @@ export const FACTS = {
 };
 
 const combatBasics = {
+  firstSnap: 'White dots are grid inputs and lines are levels. Red tethers show the rounding error.',
   lowBytes: 'Choose *GUARD* for +12 B, or use *TUNE* to lower the bit cost.',
   guard: 'Press confirm as the ring meets the target; a perfect guard also restores 2 B.',
   charge: 'A heavy hit is coming: choose *GUARD* to brace, then time the ring.',
@@ -351,7 +352,6 @@ export const COACH = {
   nib: {
     ...combatBasics,
     intro: '*TUNE* to 4 bits, choose *SNAP*, then lock when the bracket fits the leaf motes.',
-    firstSnap: 'White dots are true values and lines are levels, and red tethers show what the snap lost.',
     fizzle: 'Too few levels or a loose range: try 4 bits and lock near the outer motes.',
     clipped: 'Motes hit the ends: lock a wider range, but watch the gaps between levels.',
     perfect: 'PERFECT means at least 98.5% fidelity, not lossless; extra bits may not buy more damage.',
@@ -435,7 +435,6 @@ export const COACH = {
     ...combatBasics,
     lowBytes: 'Choose GUARD for +12 B; once Bit Dial is learned, TUNE can lower the bit cost.',
     intro: 'Choose SNAP, then lock the 4-bit bracket around the motes, not empty space.',
-    firstSnap: 'White dots are true values and lines are levels, and red tethers show what the snap lost.',
     fizzle: 'Lock closer to the outer motes; once Bit Dial is learned, TUNE can compare bit counts.',
     clipped: 'A mote is outside the grid; widen the lock until its end level can reach it.',
     perfect: 'Clean practice snap! Keep fitting the range; finer steps are useful, but not free.',

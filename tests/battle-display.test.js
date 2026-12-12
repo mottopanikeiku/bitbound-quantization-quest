@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  createLessonDiagramModels, gridRowInfo, gridRowMetadata, gridMeterModel, gridThreadLabels, gridRowDisplay,
+  createLessonDiagramModels, gridRowInfo, gridRowMetadata, gridMeterModel, gridThreadLabels, gridRowDisplay, inspectMote,
 } from '../src/battle/gridviz.js';
 import { weightedVectors, weightedFidelity, formatFidelity } from '../src/battle/metrics.js';
 import { buildSpell } from '../src/battle/spell.js';
+import { Battle } from '../src/battle/battle.js';
+import { intendedGear } from '../src/battle/foes.js';
 import { symmetricParams, affineParams, levelsOf, quantizeVector, fidelity } from '../src/quantization.js';
 import { measureText } from '../src/engine/font.js';
 import { PAL } from '../src/art/palette.js';
@@ -41,6 +43,69 @@ test('the renderer metadata reports actual symmetric and affine level counts and
   const withoutLevels = gridRowInfo({ bits: 3, mode: 'affine', lo: 0, hi: 1 });
   assert.equal(withoutLevels.count, 8, 'affine fallback uses every code even without a level array');
   close(withoutLevels.scale, 1 / 7, 'affine fallback displayed step');
+});
+
+test('the lens follows the largest absolute error and distinguishes clipping, ties, and kept slots', () => {
+  const essence = { rows: [{ label: 'Wave', values: [-4, 1.5, 2, 9] }] };
+  const spell = buildSpell(essence, { bits: 3, spotlight: 1 }, { ranges: [3], protected: [3] });
+  const row = spell.rows[0];
+  const worst = inspectMote(row);
+  assert.equal(worst.index, 0);
+  assert.equal(worst.status, 'CLIPPED');
+  assert.equal(worst.error, '+1');
+  assert.equal(worst.code, '-3');
+  assert.match(worst.why, /low edge/);
+  const tie = inspectMote(row, 1);
+  assert.match(tie.why, /even step/);
+  assert.equal(tie.rebuilt, '2');
+  assert.equal(tie.error, '+0.5');
+  assert.equal(inspectMote(row, 2).status, 'ON GRID');
+  const kept = inspectMote(row, 3);
+  assert.equal(kept.status, 'KEPT');
+  assert.equal(kept.error, '0');
+  assert.doesNotMatch(kept.readout, /code|null/i);
+});
+
+test('the lens decodes affine codes with the cast zero-point, not the visible rounded step', () => {
+  const essence = { rows: [{ label: 'Bell', values: [-1, 0.79, 2] }] };
+  const [row] = buildSpell(essence, { bits: 3, zero: true }, { lows: [-1], highs: [2] }).rows;
+  const lens = inspectMote(row, 1);
+  assert.equal(lens.code, '4');
+  assert.equal(lens.status, 'ROUNDED');
+  assert.equal(lens.rebuilt, '0.8571');
+  assert.equal(lens.error, '+0.06714');
+  assert.ok(lens.formula.includes('0.4286 × (4 - 2)'));
+});
+
+test('Balance labels the scaled A and W that reach the grid, not the raw pair or floating-point noise', () => {
+  const game = { state: { techniques: ['bits', 'balance'], gear: intendedGear('vesper') } };
+  const battle = new Battle({ game, foeId: 'vesper', mode: 'practice', zone: 5 });
+  battle._commitCast();
+  const { essence, spell } = battle.lastCast;
+  assert.ok(essence.inputs[0][0] > 20);
+  assert.equal(essence.weights[0], 1 / essence.inputs[0][0]);
+  for (const [row, label] of [[spell.rows[0], 'Scaled A'], [spell.rows.at(-1), 'Scaled W']]) {
+    const lens = inspectMote(row, 0);
+    assert.equal(lens.inputLabel, label);
+    assert.equal(lens.value, '1');
+    assert.ok(lens.readout.includes(label + ' 1.'));
+    assert.equal(lens.error, '0');
+    assert.equal(inspectMote(row).status, 'ON GRID');
+  }
+});
+
+test('the lens separates small real errors from roundoff and explains matching display digits', () => {
+  const values = [1 - 2 * Number.EPSILON, 1e-16, 0.99999, 1 - 1e-10];
+  const [row] = buildSpell({ rows: [{ values, label: 'Wave' }] }, { bits: 2 }, { ranges: [1] }).rows;
+  assert.equal(inspectMote(row, 0).error, '0');
+  assert.equal(inspectMote(row, 1).error, '-1e-16');
+  assert.equal(inspectMote(row).index, 2);
+  const close = inspectMote(row, 2);
+  assert.notEqual(close.value, close.rebuilt);
+  assert.equal(close.error, '+0.00001');
+  const tiny = inspectMote(row, 3);
+  assert.equal(tiny.error, '+1e-10');
+  assert.match(tiny.why, /full precision/);
 });
 
 test('lesson models supply the same row labels the diagram renderer consumes', () => {

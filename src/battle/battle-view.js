@@ -5,7 +5,7 @@ import { drawBattleCreature, battleCreatureSize, drawFriendEmblem } from '../art
 import { drawCharacter } from '../art/characters.js';
 import { drawText, wrapText, FONT_METRICS } from '../engine/font.js';
 import { drawBar, drawMenu, drawWindow, drawIcon, drawCursor } from '../ui/kit.js';
-import { drawGridPanel } from './gridviz.js';
+import { drawGridPanel, drawMoteLens } from './gridviz.js';
 import { clamp } from '../engine/util.js';
 import { formatFidelity } from './metrics.js';
 import { drawGradeStamp } from '../art/vfx.js';
@@ -55,9 +55,11 @@ export function battleLayout(screen, foeId = 'nib', inputDriven = false) {
   layout.castStage = portrait
     ? inputDriven ? { x: w - 68, y: 35, w: 62, h: 60 } : { ...layout.reaction }
     : inputDriven ? { x: stage.x, y: 35, w: stage.w, h: 60 } : stage;
+  // Small creatures still need space for both the measured and kept channels.
+  const panelWidth = Math.max(stage.w, 116);
   layout.causality = inputDriven ? portrait
     ? { x: 6, y: 35, w: w - 74, h: 60 }
-    : { x: stage.x, y: 99, w: stage.w, h: h - 163 } : null;
+    : { x: w - 8 - panelWidth, y: 99, w: panelWidth, h: h - 163 } : null;
   const guardTop = portrait ? bottom + 3 : layout.work.y;
   const guardBottom = layout.party.y - 4;
   const guardRadius = Math.min(47, Math.floor((guardBottom - guardTop) / 2));
@@ -118,7 +120,7 @@ function drawHeader(ctx, battle, layout, t) {
   if (!layout.portrait) {
     drawText(ctx, battle.mode === 'well' ? 'WELL B' + battle.well.depth : battle.mode === 'duel' ? 'DUEL ' + battle.duelAccepted + '/3' : battle.mode === 'practice' ? 'PRACTICE' : battle.guardian ? 'GUARDIAN' : 'STATIC', r.x + r.w + 9, r.y + 3, { font: 'small', color: PAL.ui.dim });
     if (battle.bossPhase === 2) drawText(ctx, 'PHASE 2', r.x + r.w + 9, r.y + 12, { font: 'small', color: PAL.ui.gold });
-    const cost = battle.preview?.cost ?? 0;
+    const cost = battle.displayCost;
     const chip = layout.cost;
     drawWindow(ctx, chip.x, chip.y, chip.w, chip.h, cost > battle.hero.bytes ? 'danger' : 'gold', t);
     drawIcon(ctx, 'byte', chip.x + 6, chip.y + 3);
@@ -162,12 +164,12 @@ function drawParty(ctx, battle, layout, t) {
   drawText(ctx, `${battle.hero.bytes} B`, labelX, r.y + 31, { font: 'small', color: PAL.ui.bytes });
   drawBar(ctx, meterX, r.y + 33, meterW, 5, battle.hero.bytes, battle.limits.maxBytes, { fill: PAL.ui.bytes });
   const pipX = layout.portrait ? r.x + r.w - 49 : r.x + r.w - 39;
-  const pipY = layout.portrait ? r.y + 6 : r.y + 42;
+  const pipY = layout.portrait ? r.y + 6 : r.y + 40;
   for (let i = 0; i < 4; i++) {
     ctx.fillStyle = i < battle.resonance ? PAL.ui.gold : PAL.night[4];
     ctx.fillRect(pipX + i * 8, pipY, 5, 5);
   }
-  if (!layout.portrait) drawText(ctx, battle.resonance === 4 ? 'FULL RESONANCE' : `${battle.hero.snacks} snacks · R ${battle.resonance}/4`, r.x + 31, r.y + 42, { font: 'small', color: battle.resonance === 4 ? PAL.ui.gold : PAL.ui.dim });
+  if (!layout.portrait) drawText(ctx, battle.resonance === 4 ? 'FULL RESONANCE' : `${battle.hero.snacks} snacks · R ${battle.resonance}/4`, labelX, pipY, { font: 'small', color: battle.resonance === 4 ? PAL.ui.gold : PAL.ui.dim });
 }
 
 export function battlePrompt(battle) {
@@ -176,7 +178,15 @@ export function battlePrompt(battle) {
   const back = touch ? 'B' : 'ESC';
   if (battle.phase === 'menu') return touch ? 'D-pad choose · A select · START pause' : 'ARROWS choose · ENTER confirm · N notes';
   if (battle.phase === 'tune') return `← → change · ${act} toggle · ${back} ready`;
-  if (battle.phase === 'scan') return battle.lastCast ? `←→ Current/Last · ↑↓ scroll · ${back} back` : `↑↓ scroll · ${act}/${back} return`;
+  if (battle.moteLens) {
+    const rows = battle.lastCast.spell.rows.length > 1 ? '←→ row · ' : '';
+    const exit = battle.phase === 'scan' ? `${act}/${back} scan` : `${back} grid · ${act} next`;
+    return `↑↓ mote · ${rows}${exit}`;
+  }
+  if (battle.phase === 'scan') {
+    if (battle.scanPage) return `←→ page · ↑↓ scroll · ${act} lens · ${back} back`;
+    return `${battle.lastCast ? '←→ last snap · ' : ''}↑↓ scroll · ${act}/${back} back`;
+  }
   if (battle.phase === 'friends') return `↑↓ friend · ←→ plan · ${act} arm · ${back} back`;
   if (battle.phase === 'result') {
     if (battle.result?.grade && battle.tallyAge < TALLY_DURATION) return `${act} finish tally`;
@@ -185,13 +195,12 @@ export function battlePrompt(battle) {
   }
   if (['lock', 'balance'].includes(battle.phase)) return touch ? 'A lock · hold STEADY · B back' : 'ENTER lock · SHIFT steady · ESC back';
   if (battle.phase === 'spotlight') return `${touch ? 'D-pad' : 'Arrows'} channel · ${act} keep · ${back} back`;
-  if (battle.phase === 'budget') return `↑↓ head · ←→ bits · ${act} ready`;
+  if (battle.phase === 'budget') return `↑↓ head · ←→ bits · ${act} ready · ${back} back`;
   if (battle.phase === 'guard-ready') return `Release ${act} · tap ${act} when ready`;
   if (battle.phase === 'guard') return battle.guardAttempt ? 'TAP USED · wait for the next beat' : `Tap ${act} as the rings meet`;
   if (battle.phase === 'cast-result') {
-    if (battle.lastSpell.rows.length > 1) return `←→ inspect row · ${act} read on`;
-    if (battle.resultRetained) return `${act} read on${battle.resultMessages.length ? ' · ' + (battle.resultMessages.length + 1) + ' notes' : ''}`;
-    return `Auto · ${act} continue · hold to speed`;
+    const rows = battle.lastSpell.rows.length > 1 ? '←→ row · ' : '';
+    return `${battle.resultRetained ? '' : 'Auto · '}↑↓ mote lens · ${rows}${act} next`;
   }
   return `Hold ${act} to speed animations`;
 }
@@ -199,7 +208,7 @@ export function battlePrompt(battle) {
 function drawMessage(ctx, battle, layout, t) {
   const r = layout.message;
   drawWindow(ctx, r.x, r.y, r.w, r.h, 'dialog', t);
-  textBlock(ctx, battle.message, r.x + 8, r.y + 6, r.w - 16, { maxLines: 3, maxChars: Math.floor((battle.messageAge ?? 10) * 82) });
+  textBlock(ctx, battle.moteLens?.why ?? battle.message, r.x + 8, r.y + 6, r.w - 16, { maxLines: 3, maxChars: battle.moteLens ? Infinity : Math.floor((battle.messageAge ?? 10) * 82) });
   drawText(ctx, battlePrompt(battle), r.x + 8, r.y + r.h - 11, { font: 'small', color: PAL.ui.dim });
 }
 
@@ -225,7 +234,7 @@ function drawTune(ctx, battle, layout, t) {
   });
   if (items.length > visible) drawText(ctx, `${start + 1}–${Math.min(start + visible, items.length)}/${items.length}`, r.x + listW - 7, r.y + 7, { font: 'small', align: 'right', color: PAL.ui.dim });
   const grid = layout.portrait ? { x: r.x, y: r.y + listH + 4, w: r.w, h: r.h - listH - 4 } : { x: r.x + listW + 6, y: r.y, w: r.w - listW - 6, h: r.h };
-  drawGridPanel(ctx, grid, battle.gridModel, t, { focusRow: layout.portrait, compact: true, showLegend: false, title: 'PREVIEW · IDEAL RANGE', reduced: battle.game.reducedMotion });
+  drawGridPanel(ctx, grid, battle.gridModel, t, { focusRow: layout.portrait, compact: true, showLegend: false, title: 'RANGE PREVIEW', reduced: battle.game.reducedMotion });
 }
 
 function drawFriends(ctx, battle, layout, t) {
@@ -266,6 +275,7 @@ export function scanPanelContent(battle, layout) {
 
 function drawScan(ctx, battle, layout, t) {
   const r = layout.work;
+  if (battle.moteLens) return drawMoteLens(ctx, r, battle.moteLens, t, battle.game.reducedMotion);
   drawWindow(ctx, r.x, r.y, r.w, r.h, 'default', t);
   drawIcon(ctx, 'scan', r.x + 9, r.y + 7);
   const last = battle.scanPage > 0;
@@ -274,14 +284,20 @@ function drawScan(ctx, battle, layout, t) {
   const start = Math.min(battle.scanScroll ?? 0, Math.max(0, rows.length - capacity));
   rows.slice(start, start + capacity).forEach((line, index) => drawText(ctx, line, text.x, text.y + index * 9, { font: 'small', color: PAL.ui.text }));
   if (rows.length > capacity) drawText(ctx, `↑ ↓ ${start + 1}–${Math.min(start + capacity, rows.length)}/${rows.length}`, text.x, text.y + text.h + 2, { font: 'small', color: PAL.ui.gold });
-  drawGridPanel(ctx, chart, battle.gridModel, t, { focusRow: layout.portrait, compact: true, showLegend: false, title: last ? 'LAST SNAP · RED = ERROR' : battle.essence.hidden ? 'BOTH ARCHIVES · FIXED RULER' : 'VALUE DISTRIBUTION' });
+  const title = last ? 'LAST SNAP · RED = ERROR' : !battle.essence.hidden ? 'VALUE DISTRIBUTION'
+    : battle.gear.calib ? 'BOTH ARCHIVES · FIXED RULER' : 'TIDE GAUGE OFF';
+  drawGridPanel(ctx, chart, battle.gridModel, t, { focusRow: layout.portrait, compact: true, showLegend: false, title });
 }
 
 function drawSpotlight(ctx, battle, layout, t) {
   const r = layout.work;
   drawWindow(ctx, r.x, r.y, r.w, r.h, 'gold', t);
   drawText(ctx, `SPOTLIGHT · KEEP ${battle.gear.spotlight}`, r.x + 9, r.y + 6, { color: PAL.ui.gold });
-  textBlock(ctx, 'This input multiplies this weight’s rounding error, so keep hot channels.', r.x + 9, r.y + 19, r.w - 18, { font: 'small', maxLines: 2, color: PAL.ui.dim });
+  const pinned = battle.assistPlan?.channel;
+  const hint = pinned != null ? `Hot Lantern locked #${pinned + 1}. Choose one more weight.`
+    : battle.essence.inputs ? 'Bars show peak input size. Hot inputs amplify weight errors.'
+    : 'Bars show absolute values. Kept values skip the grid.';
+  textBlock(ctx, hint, r.x + 9, r.y + 19, r.w - 18, { font: 'small', maxLines: 2, color: PAL.ui.dim });
   const hot = battle.salience;
   const cols = layout.portrait ? 8 : 16;
   const rows = Math.ceil(hot.length / cols);
@@ -305,21 +321,22 @@ function drawBudget(ctx, battle, layout, t) {
   const r = layout.work;
   drawWindow(ctx, r.x, r.y, r.w, r.h, 'gold', t);
   drawText(ctx, 'BIT BUDGET · THREE HEADS', r.x + 9, r.y + 7, { color: PAL.ui.gold });
-  const labels = battle.essence.rows.map(row => row.label.split(' ')[0].toUpperCase());
-  const sensitivities = battle.essence.sensitivities ?? [3, 1, 0.4];
+  const { sensitivities } = battle.essence;
+  const { rows } = battle.preview;
   const listWidth = layout.portrait ? r.w : 174;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < rows.length; i++) {
+    const name = rows[i].label.split(' ')[0].toUpperCase();
     const y = r.y + 26 + i * (layout.portrait ? 15 : 24);
     if (battle.budgetIndex === i) drawCursor(ctx, r.x + 9, y, t);
-    drawText(ctx, labels[i] + (layout.portrait ? ' ×' + sensitivities[i] : ''), r.x + 21, y, { color: battle.budgetIndex === i ? PAL.ui.gold : PAL.ui.text });
+    drawText(ctx, name + (layout.portrait ? ' ×' + sensitivities[i] : ''), r.x + 21, y, { color: battle.budgetIndex === i ? PAL.ui.gold : PAL.ui.text });
     if (!layout.portrait) drawText(ctx, `${sensitivities[i]}× sensitive`, r.x + 21, y + 10, { font: 'small', color: PAL.ui.dim });
-    drawText(ctx, `← ${battle.gear.budget[i]} BIT →`, r.x + listWidth - 12, y + 3, { font: 'small', align: 'right', color: PAL.ui.good });
+    drawText(ctx, `← ${rows[i].bits} BIT →`, r.x + listWidth - 12, y + 3, { font: 'small', align: 'right', color: PAL.ui.good });
   }
   const previewRect = layout.portrait
     ? { x: r.x + 6, y: r.y + 69, w: r.w - 12, h: r.h - 89 }
     : { x: r.x + 179, y: r.y + 22, w: r.w - 185, h: r.h - 42 };
   if (previewRect.h >= 42) drawGridPanel(ctx, previewRect, battle.gridModel, t, { focusRow: layout.portrait, compact: true, showLegend: false, title: 'SPEND WHERE ERROR MATTERS' });
-  drawText(ctx, `${battle.preview.cost} B packet · change bits where it matters`, r.x + 9, r.y + r.h - 12, { font: 'small', color: battle.preview.cost > battle.hero.bytes ? PAL.ui.error : PAL.ui.bytes });
+  drawText(ctx, `Packet ${battle.preview.cost} B · available ${battle.hero.bytes} B`, r.x + 9, r.y + r.h - 12, { font: 'small', color: battle.preview.cost > battle.hero.bytes ? PAL.ui.error : PAL.ui.bytes });
 }
 
 const numeric = value => Math.abs(value) >= 100 ? value.toFixed(0) : Math.abs(value) >= 10 ? value.toFixed(1) : value.toFixed(2);
@@ -331,36 +348,40 @@ function drawCausality(ctx, battle, rect, t) {
   drawWindow(ctx, rect.x, rect.y, rect.w, rect.h, 'glass', t);
   const x = rect.x + 5;
   const width = rect.w - 10;
-  const channel = battle.locks.protected[0] ?? battle.salience.indexOf(Math.max(...battle.salience));
+  const [hottest] = battle.hotChannels;
   const weight = spell.rows.find(row => row.source === 'weight');
   const activation = spell.rows.find(row => row.source === 'activation');
   if (!activation) {
-    drawText(ctx, `HOT #${channel + 1} · TRUE > REBUILT`, x, rect.y + 5, { font: 'small', color: PAL.ui.gold });
+    drawText(ctx, battle.spotlightLabel, x, rect.y + 4, { font: 'small', color: PAL.ui.gold });
+    drawText(ctx, 'OUTPUT → REBUILT', x, rect.y + 12, { font: 'small', color: PAL.ui.dim });
     const max = Math.max(1e-6, ...spell.reference.map(Math.abs), ...spell.reconstructed.map(Math.abs));
     for (let i = 0; i < spell.reference.length; i++) {
-      const y = rect.y + 15 + i * 11;
-      drawText(ctx, `${i + 1}: ${numeric(spell.reference[i])} > ${numeric(spell.reconstructed[i])}`, x, y, { font: 'small', color: PAL.ui.text });
+      const y = rect.y + 20 + i * 10;
+      drawText(ctx, `${i + 1}: ${numeric(spell.reference[i])} → ${numeric(spell.reconstructed[i])}`, x, y, { font: 'small', color: PAL.ui.text });
       const center = x + Math.floor(width / 2);
-      for (const [value, color, offset] of [[spell.reference[i], PAL.cream[6], 7], [spell.reconstructed[i], PAL.water[6], 9]]) {
+      for (const [value, color, offset] of [[spell.reference[i], PAL.cream[6], 6], [spell.reconstructed[i], PAL.water[6], 8]]) {
         const size = Math.round(value / max * (width / 2 - 2));
         ctx.fillStyle = color;
         ctx.fillRect(size < 0 ? center + size : center, y + offset, Math.max(1, Math.abs(size)), 1);
       }
     }
-    if (rect.h >= 75) textBlock(ctx, `HOT #${channel + 1}: input × weight error`, x, rect.y + 53, width, { font: 'small', maxLines: 3, color: PAL.ui.warn });
-    else if (rect.h >= 60) drawText(ctx, `HOT #${channel + 1} amplifies error`, x, rect.y + rect.h - 9, { font: 'small', color: PAL.ui.warn });
+    if (rect.h >= 75) textBlock(ctx, 'Large inputs amplify weight errors.', x, rect.y + 54, width, { font: 'small', maxLines: 3, color: PAL.ui.warn });
+    else if (rect.h >= 60) drawText(ctx, `HOT #${hottest + 1} amplifies error`, x, rect.y + rect.h - 9, { font: 'small', color: PAL.ui.warn });
   } else {
-    const rawA = essence.inputs[0][channel];
-    const rawW = essence.weights[channel];
-    const a = activation.values[channel];
-    const w = weight.values[channel];
-    const product = activation.recon[channel] * weight.recon[channel];
-    drawText(ctx, battle.gear.balance ? `#${channel + 1} A SHRINKS · W GROWS` : `PAIRED CHANNEL ${channel + 1}`, x, rect.y + 5, { font: 'small', color: PAL.ui.gold });
-    drawText(ctx, `A ${numeric(rawA)} > ${numeric(a)}`, x, rect.y + 15, { font: 'small', color: PAL.water[7] });
-    drawText(ctx, `W ${numeric(rawW)} > ${numeric(w)}`, x, rect.y + 24, { font: 'small', color: PAL.rose[6] });
+    const i = battle.moteLens?.index ?? battle.locks.protected[0] ?? hottest;
+    const token = battle.moteLens?.row.source === 'activation' ? battle.inspectRow : 0;
+    const input = spell.rows[token];
+    const rawA = essence.inputs[token][i];
+    const rawW = essence.weights[i];
+    const a = input.values[i];
+    const w = weight.values[i];
+    const product = input.recon[i] * weight.recon[i];
+    drawText(ctx, input.balanced ? `#${i + 1} RAW → SCALED` : `PAIRED CHANNEL ${i + 1}`, x, rect.y + 5, { font: 'small', color: PAL.ui.gold });
+    drawText(ctx, `A ${numeric(rawA)} → ${numeric(a)}`, x, rect.y + 15, { font: 'small', color: PAL.water[7] });
+    drawText(ctx, `W ${numeric(rawW)} → ${numeric(w)}`, x, rect.y + 24, { font: 'small', color: PAL.rose[6] });
     drawText(ctx, `RAW A×W ${numeric(rawA * rawW)} = ${numeric(a * w)}`, x, rect.y + 34, { font: 'small', color: PAL.ui.text });
     drawText(ctx, `Rounded: ${numeric(product)}`, x, rect.y + 43, { font: 'small', color: PAL.ui.gold });
-    if (rect.h >= 75) textBlock(ctx, 'A shrinks; W grows; raw A×W stays the same.', x, rect.y + 54, width, { font: 'small', maxLines: 3, color: PAL.ui.dim });
+    if (rect.h >= 75 && input.balanced) textBlock(ctx, 'Balance preserves A×W before rounding.', x, rect.y + 54, width, { font: 'small', maxLines: 3, color: PAL.ui.dim });
   }
 }
 
@@ -372,7 +393,8 @@ function drawCast(ctx, battle, layout, t) {
   if (battle.phase === 'cast-result') title = battle.lastSpell.fizzle ? 'FIZZLE · TOO NOISY' : battle.lastSpell.perfect ? 'PERFECT · 1.25×' : `${battle.lastDamage} DAMAGE · ${formatFidelity(battle.gridModel.scoreFidelity)}${battle.lastSpell.threadFidelities ? ' MIN THREAD' : ' FIDELITY'}`;
   if (battle.phase === 'cast-result' && battle.mode === 'duel') title = `ROUND ${battle.duelAccepted}/3 · ${formatFidelity(battle.gridModel.scoreFidelity)} FIDELITY`;
   textBlock(ctx, title, r.x + 3, r.y - 12, r.w - 6, { font: 'small', maxLines: 1, color: battle.phase === 'cast-result' && battle.lastSpell.fizzle ? PAL.ui.error : PAL.ui.gold });
-  drawGridPanel(ctx, r, battle.gridModel, t, { focusRow: layout.portrait, reduced: battle.game.reducedMotion, independentRows: battle.gear.groups || Boolean(battle.gear.budget), showLegend: !layout.portrait || r.h > 150 });
+  if (battle.moteLens) drawMoteLens(ctx, r, battle.moteLens, t, battle.game.reducedMotion);
+  else drawGridPanel(ctx, r, battle.gridModel, t, { focusRow: layout.portrait, reduced: battle.game.reducedMotion, independentRows: battle.gear.groups || Boolean(battle.gear.budget), showLegend: !layout.portrait || r.h > 150 });
   if (layout.causality) drawCausality(ctx, battle, layout.causality, t);
 }
 
@@ -488,7 +510,7 @@ export function drawBattleView(ctx, screen, battle, t) {
     const r = layout.command;
     drawWindow(ctx, r.x, r.y, r.w, r.h, 'default', t);
     drawMenu(ctx, r.x + 7, r.y + 8, battle.commands, battle.menu, { cols: 2, colWidth: Math.floor((r.w - 13) / 2), rowHeight: 17, t, disabled: !battle.friends?.length || battle.mode === 'duel' ? new Set([3]) : new Set() });
-    drawText(ctx, battle.charging ? 'CHARGE INCOMING · BRACE!' : `TURN ${battle.stats.turns + 1} · ${battle.preview?.cost ?? 0} B SNAP`, r.x + 8, r.y + r.h - 13, { font: 'small', color: battle.charging ? PAL.ui.warn : PAL.ui.bytes });
+    drawText(ctx, battle.charging ? 'CHARGE INCOMING · BRACE!' : `TURN ${battle.stats.turns + 1} · ${battle.castCost} B SNAP`, r.x + 8, r.y + r.h - 13, { font: 'small', color: battle.charging ? PAL.ui.warn : PAL.ui.bytes });
     if (!layout.portrait) {
       const hint = layout.commandHint;
       drawWindow(ctx, hint.x, hint.y, hint.w, hint.h, 'glass', t);

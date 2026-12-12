@@ -1,7 +1,7 @@
 // Shared, integer-raster quantization instrument for battles, bridges and lessons.
 import { PAL } from '../art/palette.js';
 import { drawText, measureText, wrapText, FONT_METRICS } from '../engine/font.js';
-import { drawWindow, drawBar } from '../ui/kit.js';
+import { drawWindow, drawBar, drawIcon } from '../ui/kit.js';
 import { symmetricParams, affineParams, quantizeVector, levelsOf, fidelity, packetBytes, roundEven, dot } from '../quantization.js';
 import { weightedVectors, formatFidelity } from './metrics.js';
 
@@ -332,6 +332,7 @@ function drawRow(ctx, cell, row, info, model, index, t, options) {
   }
 
   const values = row.values ?? EMPTY;
+  const xOf = i => left + 3 + Math.round((i + 0.5) * Math.max(0, width - 6) / values.length);
   if (hidden) {
     const count = Math.max(1, Math.min(values.length || 6, Math.floor(width / 10)));
     for (let i = 0; i < count; i++) {
@@ -346,9 +347,17 @@ function drawRow(ctx, cell, row, info, model, index, t, options) {
   const rawSnap = clamp(model.snap ?? 0, 0, 1);
   const snap = reduced ? (rawSnap < 0.5 ? 0 : 1) : rawSnap * rawSnap * (3 - 2 * rawSnap);
   const small = width / Math.max(1, values.length) < 5;
+  if (options.moteIndex != null) {
+    const x = xOf(options.moteIndex);
+    box(ctx, x - 4, top, 9, bottom - top + 1, PAL.gold[0]);
+    for (let i = 0; i < 3; i++) {
+      box(ctx, x - 2 + i, top - 4 + i, 5 - 2 * i, 1, PAL.gold[6]);
+      box(ctx, x - 2 + i, bottom + 4 - i, 5 - 2 * i, 1, PAL.gold[6]);
+    }
+  }
   let previousX = 0, previousY = 0;
   for (let i = 0; i < values.length; i++) {
-    const x = left + 3 + Math.round((i + 0.5) * Math.max(0, width - 6) / values.length);
+    const x = xOf(i);
     const y = yOf(values[i]);
     if (i) line(ctx, previousX, previousY, x, y, PAL.teal[2], true);
     previousX = x; previousY = y;
@@ -359,7 +368,7 @@ function drawRow(ctx, cell, row, info, model, index, t, options) {
     const code = row.codes?.[i] ?? clamp(roundEven(value / info.scale) + info.zero, info.qmin, info.qmax);
     const reconstructed = kept ? value : row.recon?.[i] ?? info.scale * (code - info.zero);
     const clipped = !kept && (row.clipped?.[i] ?? (value < info.lo - 1e-9 || value > info.hi + 1e-9));
-    const x = left + 3 + Math.round((i + 0.5) * Math.max(0, width - 6) / values.length);
+    const x = xOf(i);
     const from = yOf(value), to = yOf(reconstructed), at = yOf(mix(value, reconstructed, snap));
     if (row.salient?.[i] || kept) {
       for (let y = top + 1; y < bottom; y += 4) box(ctx, x, y, 1, 1, kept ? PAL.gold[2] : PAL.night[4]);
@@ -378,7 +387,10 @@ function drawRow(ctx, cell, row, info, model, index, t, options) {
     }
     const color = clipped ? (!reduced && Math.floor(t * 3) % 2 ? PAL.ember[7] : PAL.ui.clip)
       : snap > 0.02 ? PAL.teal[7] : PAL.cream[3];
-    mote(ctx, x, at, color, small, kept);
+    if (options.moteIndex === i && !kept) {
+      if (Math.abs(from - to) > 3) hollow(ctx, x, from, PAL.cream[3]);
+      mote(ctx, x, at, clipped ? PAL.ui.clip : PAL.teal[7], false);
+    } else mote(ctx, x, at, color, small, kept);
     if (value < view.min || value > view.max) {
       const edgeY = value > view.max ? top : bottom, direction = value > view.max ? 1 : -1;
       box(ctx, x, edgeY, 1, 1, PAL.ui.clip);
@@ -387,8 +399,87 @@ function drawRow(ctx, cell, row, info, model, index, t, options) {
   }
 }
 
+function moteError(row, i) {
+  const input = row.values[i], rebuilt = row.recon[i];
+  // Balance and reconstruction each take several floating-point operations.
+  // Allow roundoff at this magnitude, not a fixed floor that erases tiny signals.
+  const tolerance = 8 * Number.EPSILON * Math.max(Math.abs(input), Math.abs(rebuilt));
+  const diff = rebuilt - input;
+  return Math.abs(diff) <= tolerance ? 0 : diff;
+}
+
+/** Inspect a committed row, never a re-quantization of rounded display values. */
+export function inspectMote(row, index) {
+  if (index == null) {
+    let largest = -1;
+    for (let i = 0; i < row.values.length; i++) {
+      const gap = Math.abs(moteError(row, i));
+      if (gap > largest) { largest = gap; index = i; }
+    }
+  }
+  const info = gridRowInfo(row);
+  const value = row.values[index], rebuilt = row.recon[index], code = row.codes[index];
+  const kept = row.protected[index], clipped = row.clipped[index];
+  const diff = moteError(row, index);
+  const exact = diff === 0;
+  const fmt = (n, digits = 4) => String(Number(n.toPrecision(digits)));
+  const inputLabel = row.balanced ? (row.source === 'activation' ? 'Scaled A' : 'Scaled W') : 'Input';
+  let shown = fmt(value), result = exact ? shown : fmt(rebuilt);
+  if (!exact && shown === result) {
+    shown = fmt(value, 7);
+    result = fmt(rebuilt, 7);
+  }
+  const error = exact ? '0' : (diff > 0 ? '+' : '') + fmt(diff);
+  const status = kept ? 'KEPT' : clipped ? 'CLIPPED' : exact ? 'ON GRID' : 'ROUNDED';
+  const offset = info.affine ? `(${code} - ${row.zero})` : code;
+  const formula = kept ? 'Spotlight · +3 B' : `Step ${fmt(row.scale)} × ${offset}`;
+  let why;
+  if (kept) why = 'Spotlight skips rounding. The extra 3 B store this value and its index.';
+  else if (exact) why = 'This input sits on a level to within numerical precision.';
+  else if (shown === result) why = 'The displayed values round to the same number. Error uses full precision.';
+  else if (clipped) why = `Past the ${value > row.hi ? 'high' : 'low'} edge. A wider range can reach this mote but spreads the levels apart.`;
+  else if (Math.abs(value / row.scale % 1) === 0.5) why = 'Halfway between levels. Round to the even step before adding the zero-point.';
+  else if (info.affine) why = `Subtract the zero-point (${row.zero}) from code ${code}. Multiply ${code - row.zero} by the step to rebuild.`;
+  else why = `Code ${code} picks the nearest level. Error = rebuilt minus input. This mote rounded ${diff > 0 ? 'up' : 'down'}.`;
+  const title = `Mote ${index + 1}/${row.values.length} · ${row.label}`;
+  const encoding = kept ? '' : `Code ${code}. Step ${fmt(row.scale)}. Zero-point ${row.zero}. `;
+  const readout = `${title}. ${status}. ${inputLabel} ${shown}. ${encoding}Rebuilt ${result}. Error ${error}. ${why}`;
+  return { row, info, index, title, status, inputLabel, value: shown, code: kept ? '★' : String(code), rebuilt: result, formula, error, why, readout };
+}
+
+export function drawMoteLens(ctx, rect, lens, t, reduced) {
+  const { x, y, w, h } = rect;
+  const { row, info, index } = lens;
+  const color = row.clipped[index] ? PAL.ui.clip : row.protected[index] ? PAL.ui.gold : PAL.ui.good;
+  drawWindow(ctx, x, y, w, h, 'gold', t);
+  drawIcon(ctx, 'scan', x + 7, y + 6);
+  label(ctx, lens.title, x + 19, y + 5, w - 70, PAL.ui.gold, 'left', 'body');
+  label(ctx, lens.status, x + w - 7, y + 6, 40, color, 'right');
+  const foot = y + h - 40;
+  drawRow(ctx, { x: x + 6, y: y + 18, w: w - 12, h: foot - y - 21 }, row, info, { snap: 1 }, 0, t,
+    { independent: true, reduced, moteIndex: index });
+  const third = Math.floor((w - 12) / 3);
+  const reading = (i, name, value, tint) => {
+    const cx = x + 6 + third * i + Math.floor(third / 2);
+    label(ctx, name, cx, foot + 1, third - 8, tint, 'center');
+    label(ctx, value, cx, foot + 10, third - 8, tint, 'center', measureText(value, 'body') <= third - 8 ? 'body' : 'small');
+    if (i) label(ctx, '→', x + 6 + third * i, foot + 9, 8, PAL.ui.dim, 'center', 'body');
+  };
+  box(ctx, x + 9 + third, foot - 1, third - 6, 22, PAL.night[1]);
+  reading(0, lens.inputLabel, lens.value, PAL.ui.text);
+  reading(1, row.protected[index] ? 'Kept' : `${row.bits}-bit code`, lens.code, PAL.ui.gold);
+  reading(2, 'Rebuilt', lens.rebuilt, PAL.ui.good);
+  const error = `Error ${lens.error}`;
+  const errorW = measureText(error, 'small');
+  box(ctx, x + 7, foot + 23, w - 14, 1, PAL.night[5]);
+  const equation = row.protected[index] ? lens.formula : `${lens.formula} ≈ ${lens.rebuilt}`;
+  const available = w - 20 - errorW;
+  label(ctx, measureText(equation, 'small') <= available ? equation : lens.formula, x + 8, foot + 27, available, PAL.water[8]);
+  label(ctx, error, x + w - 8, foot + 27, errorW, lens.error === '0' ? PAL.ui.good : PAL.ui.error, 'right');
+}
+
 function drawLegend(ctx, x, y, width, model, rows) {
-  const items = model.hidden ? [['?', 'live', PAL.water[7]]] : [['dot', 'true', PAL.cream[3]], ['ring', 'snap', PAL.teal[7]], ['line', 'error', PAL.ui.error]];
+  const items = model.hidden ? [['?', 'live', PAL.water[7]]] : [['dot', 'input', PAL.cream[3]], ['ring', 'snap', PAL.teal[7]], ['line', 'error', PAL.ui.error]];
   if (!model.hidden && rows.some((row) => row.clipped?.some(Boolean))) items.push(['dot', 'clip', PAL.ui.clip]);
   if (rows.some((row) => row.protected?.some(Boolean))) items.push(['star', 'kept', PAL.gold[6]]);
   if (model.ghosts?.length || rows.some((row) => row.ghosts?.length)) items.push(['ring', 'past', PAL.water[4]]);

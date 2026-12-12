@@ -36,6 +36,68 @@ test('every friend performs only its specified partial plan and real packet arit
     if (key === 'auric') assert.equal(result.completed.length, 0);
   }
 });
+test('Zero Anchor previews the selected head’s zero-point and leaves its high edge open', () => {
+  const { battle } = fixture('auric');
+  battle.gear.budget = [4, 3, 2];
+  battle._friends();
+  press(battle, 'down'); // Chime
+  for (let group = 0; group < 3; group++) {
+    if (group) press(battle, 'right');
+    const row = battle.gridModel.rows[battle.gridModel.activeRow];
+    assert.equal(row.bits, battle.gear.budget[group]);
+    assert.match(battle.message, new RegExp(`z=${row.zero}\\b`));
+  }
+  assert.match(battle.message, /z=2\b.*high edge can change z/);
+  press(battle, 'confirm');
+  press(battle, 'confirm');
+  assert.equal(battle.phase, 'lock');
+  assert.deepEqual(battle.lockSteps.filter(step => step.group === 2), [{ kind: 'hi', group: 2 }]);
+});
+test('Zero Anchor highlights the weight after all shared activation rows', () => {
+  const { battle } = fixture('vesper');
+  const wisp = new Battle({ game: battle.game, foeId: 'static-5', species: 'index-wisp', zone: 5 });
+  for (const b of [battle, wisp]) {
+    b._friends();
+    press(b, 'down');
+    press(b, 'right');
+    const grid = b.gridModel;
+    const row = grid.rows[grid.activeRow];
+    assert.equal(row.source, 'weight');
+    assert.equal(row.group, 1);
+    assert.match(b.message, new RegExp(`z=${row.zero}\\b`));
+  }
+});
+test('Hot Lantern quotes both required slots and keeps its own choice locked', () => {
+  const { battle } = fixture('cinder');
+  battle.gear.spotlight = 2;
+  battle.hero.bytes = 15;
+  arm(battle, 'cinder');
+  assert.equal(battle.phase, 'friends');
+  assert.match(battle.message, /Need 16 B; you have 15/);
+  assert.equal(battle.hero.bytes, 15);
+  assert.equal(battle.armedAssist, null);
+  assert.deepEqual(battle.assistsUsed, []);
+  battle.hero.bytes = 16;
+  battle._assistPreview();
+  assert.match(battle.message, /Preview 16 B/);
+  assert.match(battle.message, /2 slots × 3 B/);
+  assert.equal(battle.gridModel.cost, 16);
+  assert.match(battle.describe(), /Cost 16\./);
+  press(battle, 'confirm');
+  const fixed = battle.assistPlan.channel;
+  battle.pickIndex = fixed;
+  press(battle, 'confirm');
+  assert.deepEqual(battle.locks.protected, [fixed]);
+  assert.equal(battle.phase, 'spotlight');
+  assert.equal(battle.gridModel.cost, 16);
+  assert.match(battle.describe(), /Cost 16\./);
+  assert.match(battle.message, /locked channel/);
+  press(battle, 'right');
+  press(battle, 'confirm');
+  assert.equal(battle.phase, 'lock');
+  assert.deepEqual(battle.locks.protected, [fixed, battle.pickIndex]);
+  assert.equal(battle.preview.cost, 16);
+});
 test('one charge; canceled or unaffordable casts keep it; committed fizzles spend it', () => {
   const { battle, events } = fixture('chime');
   arm(battle, 'chime'); assert.equal(battle.phase, 'lock'); assert.deepEqual(battle.lockSteps.map(step => step.kind), ['hi']);

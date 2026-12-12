@@ -31,7 +31,7 @@ export const TECHNIQUES = Object.freeze({
   groups: { id: 'groups', name: 'Group Rulers', short: 'Give each group of values its own scale.', icon: 'groups' },
   spotlight: { id: 'spotlight', name: 'Spotlight', short: 'Keep the few values that matter most in 16-bit.', icon: 'spotlight' },
   balance: { id: 'balance', name: 'Balance', short: 'Move range between activations and weights.', icon: 'balance' },
-  budget: { id: 'budget', name: 'Bit Budget', short: 'Spend different bits on different layers.', icon: 'budget' },
+  budget: { id: 'budget', name: 'Bit Budget', short: 'With Bit Budget on, SNAP sets the bits for each head.', icon: 'budget' },
 });
 
 export const BIT_CHOICES = Object.freeze([2, 3, 4, 8]);

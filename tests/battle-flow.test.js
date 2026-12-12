@@ -5,6 +5,7 @@ import { newGame } from '../src/state.js';
 import { heroStats, TECHNIQUE_ORDER } from '../src/content/game-data.js';
 import { intendedGear } from '../src/battle/foes.js';
 import { defaultLocks } from '../src/battle/spell.js';
+import { assistAvailability, suggestBudget } from '../src/battle/assists.js';
 import { battleLayout, battlePrompt, scanPanelContent } from '../src/battle/battle-view.js';
 import { COACH } from '../src/content/lessons.js';
 
@@ -101,12 +102,130 @@ test('Spotlight chosen channels and Balance alpha survive range preparation', ()
   assert.equal(battle.lockSteps.length, 2);
 });
 
+test('keeping a cold channel does not change which input Spotlight calls hot', () => {
+  const { battle } = fixture('cinder', 4);
+  choose(battle, 5);
+  assert.ok(battle.scanLines.includes('Hot channels: 1, 2'));
+  tick(battle, ['cancel']);
+  choose(battle, 1);
+  battle.tuneIndex = battle.tuneItems.findIndex(item => item.key === 'spotlight');
+  tick(battle, ['right']);
+  tick(battle, ['cancel']);
+  choose(battle, 0);
+  tick(battle, ['right']);
+  tick(battle, ['right']);
+  tick(battle, ['confirm']);
+  assert.equal(battle.phase, 'lock');
+  assert.equal(battle.spotlightLabel, 'HOT #1 · KEPT #3');
+  tick(battle, ['confirm']);
+  tick(battle, [], 0.6);
+  assert.equal(battle.lastSpell.rows[0].protected[2], true);
+  assert.match(battle.describe(), /HOT #1 · KEPT #3/);
+  assert.equal(battle.casts[0].protectedHotChannels, 0);
+});
+
+test('different hidden waves with the same archives have identical pre-cast information even with carried Spotlight', () => {
+  const { game } = fixture('brine', 7);
+  game.state.gear = { ...game.state.gear, spotlight: 2, budget: [8, 2, 2] };
+  const [a, b] = [0, 2].map(turn => {
+    const battle = new Battle({ game, foeId: 'brine', mode: 'practice', zone: 2 });
+    battle.stats.turns = turn;
+    battle._beginTurn();
+    return battle;
+  });
+  assert.notDeepEqual(a.essence.rows, b.essence.rows);
+  assert.deepEqual(a.essence.archive, b.essence.archive);
+  assert.equal(a.essence.forecast, b.essence.forecast);
+  for (const battle of [a, b]) {
+    assert.equal(battle.gear.spotlight, 0);
+    assert.equal(battle.gear.budget, null);
+    assert.deepEqual(battle.salience, []);
+    assert.ok(!battle.tuneItems.some(item => item.key === 'spotlight'));
+    assert.equal(assistAvailability('cinder', battle).ok, false);
+    assert.equal(suggestBudget(battle, 40), null);
+    assert.deepEqual(battle.locks.protected, []);
+    assert.equal(battle.preview.cost, 10);
+    assert.equal(battle.preview.packet.spotlight, 0);
+  }
+  for (const menu of [1, 5, 3, 0]) {
+    for (const battle of [a, b]) {
+      choose(battle, menu);
+      if (menu === 3) { tick(battle, ['down']); tick(battle, ['down']); } // Archive Echo
+      if (menu === 0) tick(battle, [], 0.5);
+    }
+    assert.deepEqual(a.preview, b.preview);
+    assert.equal(a.preview.fidelity, undefined);
+    assert.equal(a.gridModel.rows[0].values, undefined);
+    assert.equal(a.gridModel.rows[0].codes, undefined);
+    assert.deepEqual(a.gridModel, b.gridModel);
+    assert.deepEqual(a.scanLines, b.scanLines);
+    assert.deepEqual(a.locks, b.locks);
+    assert.equal(a.describe(), b.describe());
+    if (menu !== 0) for (const battle of [a, b]) tick(battle, ['cancel']);
+  }
+  for (const battle of [a, b]) {
+    assert.equal(battle.phase, 'lock');
+    assert.deepEqual(battle.targets[0].values, battle.essence.ghosts);
+    tick(battle, ['confirm']);
+    assert.equal(battle.lastSpell.cost, 10);
+    assert.equal(battle.gridModel.hidden, false);
+    assert.deepEqual(battle.gridModel.rows[0].values, battle.essence.rows[0].values);
+  }
+});
+
+test('carried Bit Budget cannot open an editor or bypass affordability without sensitivity heads', () => {
+  for (const id of ['nib', 'spindle', 'vesper']) {
+    const { game } = fixture(id, 7);
+    game.state.gear.budget = [8, 2, 2];
+    const battle = new Battle({ game, foeId: id, mode: 'practice' });
+    assert.equal(battle.gear.budget, null);
+    assert.deepEqual(game.state.gear.budget, [8, 2, 2]);
+    choose(battle, 1);
+    assert.ok(!battle.tuneItems.some(item => item.key === 'budget'));
+    assert.equal(suggestBudget(battle, 40), null);
+    tick(battle, ['cancel']);
+    if (id === 'nib') {
+      assert.equal(battle.preview.cost, 10);
+      assert.equal(battle.preview.rows[0].bits, 4);
+      battle.hero.bytes = 9;
+      choose(battle, 0);
+      assert.equal(battle.phase, 'menu');
+      battle.hero.bytes = 10;
+    }
+    choose(battle, 0);
+    assert.equal(battle.phase, 'lock');
+  }
+});
+
+test('fleeing an incompatible encounter preserves previously saved head widths', () => {
+  const { game } = fixture('static-6', 7);
+  game.state.gear.budget = [8, 2, 2];
+  const detour = new Battle({ game, foeId: 'static-0', mode: 'campaign', guardian: false });
+  assert.equal(detour.gear.budget, null);
+  assert.equal(detour.castCost, 10);
+  detour.flee();
+  game.state.gear = { ...game.state.gear, ...detour.result.gear };
+  const back = new Battle({ game, foeId: 'static-6', mode: 'campaign', guardian: false, zone: 6 });
+  assert.deepEqual(back.gear.budget, [8, 2, 2]);
+  back.gear.budget = null;
+  back.flee();
+  assert.equal(back.result.gear.budget, null);
+});
+
 test('Brine SCAN and preview hide live fidelity but reveal calibration statistics', () => {
   const { battle } = fixture('brine', 2);
   choose(battle, 5);
   assert.equal(battle.gridModel.hidden, true);
   assert.equal(battle.gridModel.fidelity, undefined);
-  assert.ok(battle.scanLines.some(line => line.includes('90% of past calm values')));
+  for (const [name, archive] of Object.entries(battle.essence.archive)) {
+    const line = battle.scanLines.find(text => text.toLowerCase().startsWith(name));
+    const [, count, total, percent, radius] = line.match(/(\d+)\/(\d+) \(([\d.]+)%\) within ±([\d.]+)/);
+    const inside = archive.filter(value => Math.abs(value) <= Number(radius)).length;
+    assert.equal(Number(total), archive.length);
+    assert.equal(Number(count), inside);
+    assert.equal(Number(percent), 100 * inside / archive.length);
+    assert.ok(inside < archive.length, 'the example trims tails rather than just reporting the maximum');
+  }
   assert.ok(battle.scanLines.some(line => line.includes('hidden')));
   assert.deepEqual(battle.gridModel.view, { min: -2.4, max: 2.4 });
 });
@@ -153,7 +272,7 @@ test('cast reaches result, snapshots reward data and requires a fresh confirm', 
   assert.equal(battle.foeHp, 0);
   tick(battle, [], 10);
   assert.equal(battle.phase, 'cast-result');
-  assert.match(battle.message, /White dots are true values/);
+  assert.equal(battle.message, COACH.nib.firstSnap);
   for (let i = 0; i < 10 && battle.phase === 'cast-result'; i++) tick(battle, ['confirm'], 0.3);
   assert.equal(battle.result.outcome, 'won');
   assert.deepEqual(battle.result.reward, { bytes: 6 });
@@ -200,15 +319,53 @@ test('new result coaches queue in order and cannot be skipped by a held confirm'
   battle._commitCast();
   tick(battle, [], 0.6);
   assert.equal(battle.resultRetained, true);
-  assert.match(battle.message, /White dots are true values/);
+  assert.equal(battle.message, COACH.nib.firstSnap);
   tick(battle, [], 5, ['confirm']);
-  assert.match(battle.message, /White dots are true values/);
+  assert.equal(battle.message, COACH.nib.firstSnap);
   tick(battle, ['confirm'], 0.3);
   assert.equal(battle.message, COACH.nib.technique, 'the identical firstSnap grid explanation is not repeated');
   tick(battle, ['confirm'], 0.1);
   assert.equal(battle.message, COACH.nib.technique);
   tick(battle, ['confirm'], 0.2);
   assert.equal(battle.message, COACH.nib.perfect);
+});
+
+test('mote lens holds an auto result, wraps within each row and leaves the cast and notes intact', () => {
+  const { battle, game } = fixture('auric', 6);
+  battle.gear = intendedGear('auric');
+  battle.locks = defaultLocks(battle.essence, battle.gear);
+  battle._commitCast();
+  battle._castResult();
+  const { message, lastCast, hero, stats } = battle;
+  const notes = [...battle.resultMessages], bytes = hero.bytes, turns = stats.turns;
+  freeze(lastCast);
+  battle.resultRetained = false;
+  tick(battle, ['up']);
+  tick(battle, [], 2);
+  assert.equal(battle.phase, 'cast-result');
+  assert.match(battle.describe(), /Mote .*Crown.*Rebuilt/);
+  const start = battle.moteLens.index;
+  tick(battle, ['up']);
+  assert.equal(battle.moteLens.index, (start + 13) % 14);
+  tick(battle, ['down']);
+  assert.equal(battle.moteLens.index, start);
+  tick(battle, ['right']);
+  assert.equal(battle.moteLens.row, lastCast.spell.rows[1]);
+  for (let i = 0; i < 16; i++) tick(battle, ['down']);
+  assert.match(battle.describe(), /Mote .*\/16 .*Wing/);
+  game.input = { lastDevice: 'touch' };
+  assert.match(battlePrompt(battle), /B grid · A next/);
+  tick(battle, ['cancel']);
+  assert.equal(battle.moteLens, null);
+  assert.equal(battle.gridModel.activeRow, 1);
+  assert.equal(battle.message, message);
+  assert.deepEqual(battle.resultMessages, notes);
+  assert.equal(hero.bytes, bytes);
+  assert.equal(stats.turns, turns);
+  tick(battle, ['down']);
+  tick(battle, ['confirm']);
+  assert.equal(battle.moteLens, null);
+  assert.equal(battle.message, notes[0]);
 });
 
 test('SCAN retains prior snapshot, range and tethers after the next essence appears', () => {
@@ -230,6 +387,61 @@ test('SCAN retains prior snapshot, range and tethers after the next essence appe
   tick(battle, ['left']);
   assert.equal(battle.gridModel.hidden, true);
   assert.deepEqual(battle.gridModel.retainedBracket, { lo: snapshot.spell.rows[0].lo, hi: snapshot.spell.rows[0].hi });
+});
+
+test('a one-row result ignores horizontal input and a held arrow cannot reopen the lens', () => {
+  const { battle } = fixture();
+  battle._commitCast();
+  battle._castResult();
+  battle.resultRetained = false;
+  tick(battle, ['left']);
+  assert.equal(battle.resultRetained, false);
+  tick(battle, ['down']);
+  tick(battle, ['cancel']);
+  battle.update(0.4, { ...input([], ['down']), repeat: key => key === 'down' });
+  assert.equal(battle.moteLens, null);
+  assert.equal(battle.phase, 'cast-result');
+});
+
+test('SCAN can inspect a past cast without revealing the new wave or spending a turn', () => {
+  const { battle, game } = fixture('brine', 2);
+  battle.locks.ranges = [0.42];
+  battle._commitCast();
+  battle._castResult();
+  const snapshot = freeze(battle.lastCast);
+  battle._beginTurn();
+  const bytes = battle.hero.bytes;
+  game.input = { lastDevice: 'touch' };
+  choose(battle, 5);
+  tick(battle, ['right']);
+  assert.match(battlePrompt(battle), /A lens/);
+  tick(battle, ['confirm']);
+  assert.equal(battle.moteLens.row, snapshot.spell.rows[0]);
+  tick(battle, ['down']);
+  tick(battle, ['cancel', 'pause']);
+  assert.equal(battle.phase, 'scan');
+  assert.equal(battle.scanPage, 1);
+  tick(battle, ['left']);
+  assert.equal(battle.gridModel.hidden, true);
+  assert.doesNotMatch(battle.describe(), /Rebuilt/);
+  tick(battle, ['confirm']);
+  assert.equal(battle.phase, 'menu');
+  assert.equal(battle.hero.bytes, bytes);
+  assert.equal(battle.stats.turns, 1);
+});
+
+test('SCAN does not describe a lossy, unclipped hit as PERFECT', () => {
+  const { battle } = fixture();
+  battle.essence = { rows: [{ label: 'Leaf', values: [1.5, 2, 3] }] };
+  battle.gear.bits = 3;
+  battle.locks.ranges = [3];
+  battle._commitCast();
+  battle._castResult();
+  battle._beginTurn();
+  battle._scan();
+  tick(battle, ['right']);
+  assert.ok(battle.lastDamage > 0);
+  assert.doesNotMatch(battle.scanLines.join(' '), /PERFECT/);
 });
 
 test('Brine breathing uses the same absolute interval in calm and storm', () => {
@@ -289,6 +501,10 @@ test('PERFECT with tiny clipping never asks the player to widen the grid', () =>
   assert.ok(battle.lastSpell.clippedCount > 0);
   assert.ok(battle.resultMessages.includes(COACH.cinder.clippedPerfect));
   assert.ok(!battle.resultMessages.includes(COACH.cinder.clipped));
+  battle._scan();
+  tick(battle, ['right']);
+  assert.ok(battle.scanLines.includes(COACH.cinder.clippedPerfect));
+  assert.ok(!battle.scanLines.includes(COACH.cinder.clipped));
 });
 
 test('native guardian stages and casting panels never overlap their neighbours', () => {
@@ -380,9 +596,17 @@ test('an unaffordable Budget can still be opened and reduced before spending byt
   choose(battle, 0);
   assert.equal(battle.phase, 'budget');
   assert.match(battle.message, /weighted fidelity preview/);
+  tick(battle, ['confirm']);
+  assert.equal(battle.phase, 'budget', 'an over-budget packet stays editable');
+  assert.match(battle.message, /Need 28 B/);
+  assert.equal(battle.hero.bytes, 18);
   tick(battle, ['left']);
+  assert.match(battle.message, /Need 21 B/);
   tick(battle, ['left']);
+  assert.match(battle.message, /Need 20 B/);
   tick(battle, ['left']);
+  assert.match(battle.message, /18 B packet fits/);
+  assert.doesNotMatch(battle.describe(), /Need|Lower a head/);
   assert.equal(battle.gear.budget[0], 2);
   assert.equal(battle.preview.cost, 18);
   assert.equal(battle.hero.bytes, 18);
@@ -416,5 +640,15 @@ test('Last snap pages expose every historical row without changing the saved cas
   }
   tick(battle, ['right']);
   assert.equal(battle.scanPage, 0);
+  tick(battle, ['right']);
+  tick(battle, ['confirm']);
+  tick(battle, ['left']);
+  assert.equal(battle.moteLens.row, snapshot.spell.rows.at(-1));
+  assert.match(battle.describe(), /Scaled W/);
+  tick(battle, ['confirm']);
+  assert.equal(battle.moteLens, null);
+  assert.equal(battle.gridModel.activeRow, snapshot.spell.rows.length - 1);
+  tick(battle, ['cancel']);
+  assert.equal(battle.phase, 'menu');
   assert.equal(battle.lastCast, snapshot);
 });

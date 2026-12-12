@@ -1,6 +1,7 @@
 import { GUARDIANS, BIT_CHOICES } from '../content/game-data.js';
 import { affineParams } from '../quantization.js';
 import { buildSpell, defaultLocks, rangeTargets } from './spell.js';
+import { supportsTechnique } from './preview.js';
 
 export const ASSISTS = Object.freeze(Object.fromEntries([
   ['nib', 'Cover the Wave', 'Cover one visible symmetric ruler; you choose bits.', 'bits', 'Nib: Room for the wave, not every possible decimal.'],
@@ -29,7 +30,7 @@ export function assistAvailability(key, battle) {
   if (key === 'spindle' && essence.rows.length < 2) return no('Mind the Whisper needs multiple visible rows.');
   if ((key === 'cinder' || key === 'vesper') && !essence.inputs?.length) return no('This assist needs visible input channels.');
   if (key === 'vesper' && essence.quantizeInputs !== true) return no('Paired Shelves needs both inputs and weights to be rounded.');
-  if (key === 'auric' && (!essence.sensitivities || essence.rows.length !== 3)) return no('Packet Sketch needs three sensitivity heads.');
+  if (key === 'auric' && !supportsTechnique(essence, 'budget')) return no('Packet Sketch needs three sensitivity heads.');
   if (key === 'auric' && (![20, 24, 28, 32, 40].includes(battle.assistChoice?.ceiling ?? 32) || (battle.assistChoice?.ceiling ?? 32) > battle.hero.bytes)) return no('Choose an affordable 20/24/28/32/40 B ceiling.');
   if (key === 'auric' && !suggestBudget(battle, battle.assistChoice?.ceiling ?? 32)) return no('No covering packet fits this affordable ceiling.');
   return { ok: true, reason: '' };
@@ -37,6 +38,7 @@ export function assistAvailability(key, battle) {
 const budgetPlans = new WeakMap();
 /** Exhaustive bounded planner. All scores and bytes come from buildSpell. */
 export function suggestBudget(battle, ceiling) {
+  if (!supportsTechnique(battle.essence, 'budget')) return null;
   const cap = Math.min(ceiling, battle.hero.bytes);
   const g = battle.phase === 'friends' ? battle.assistGear ?? battle.gear : battle.gear;
   const signature = [g.bits, g.zero, g.groups, g.spotlight, g.balance, g.calib].join('/');
@@ -80,12 +82,12 @@ export function applyAssist(key, battle) {
   }
   if (key === 'cinder') {
     gear.spotlight = Math.max(1, gear.spotlight);
-    const heat = essence.weights.map((_, i) => Math.max(...essence.inputs.map(row => Math.abs(row[i] ?? 0))));
-    const channel = heat.indexOf(Math.max(...heat));
+    const [channel] = battle.hotChannels;
     const manual = battle.assistPlan?.channel === channel ? locks.protected ?? [] : [];
     locks.protected = [channel, ...manual.filter(i => i !== channel)].slice(0, gear.spotlight);
     plan.channel = channel;
-    plan.line = 'Hot Lantern keeps channel ' + (channel + 1) + ' · +3 B metadata.';
+    plan.line = 'Hot Lantern keeps channel ' + (channel + 1) + (gear.spotlight === 1
+      ? ' · +3 B metadata.' : ` · choose ${gear.spotlight - 1} more. ${gear.spotlight} slots × 3 B.`);
   }
   if (key === 'vesper') { gear.balance = true; locks.alpha = 0.5; plan.alpha = true; plan.line = 'α = 0.5 · a·w = (a/s)(s·w) before rounding.'; }
   if (key === 'auric') {
@@ -113,9 +115,10 @@ export function applyAssist(key, battle) {
   }
   if (key === 'chime') {
     locks.lows[group] = Math.min(0, targets[group].min);
-    const params = affineParams(locks.lows[group], Math.max(0, targets[group].max), gear.bits);
+    const bits = gear.budget?.[group] ?? gear.bits;
+    const { zero } = affineParams(locks.lows[group], locks.highs[group] ?? targets[group].max, bits);
     plan.completed.push({ kind: 'lo', group });
-    plan.line = 'Zero Anchor low ' + locks.lows[group].toFixed(3) + ' · z=' + params.zero + '. You lock high.';
+    plan.line = `Zero Anchor: low ${locks.lows[group].toFixed(3)} · z=${zero}. Locking the high edge can change z.`;
   }
   battle.assistPlan = plan;
   return { ok: true, reason: '', ...plan };

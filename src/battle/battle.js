@@ -1,7 +1,9 @@
 // The battle owns only its local copy of save data. The scene applies the result.
 import { FOES, createEssence, attackFor } from './foes.js';
-import { normalizeGear, buildSpell, defaultLocks, rangeTargets, lockDomains } from './spell.js';
-import { drawBattleView, battleLayout, scanPanelContent } from './battle-view.js';
+import { normalizeGear, buildSpell, defaultLocks, rangeTargets, lockDomains, spellCost } from './spell.js';
+import { supportsTechnique, channelSalience, planningEssence, hiddenPreview } from './preview.js';
+import { drawBattleView, battleLayout, battlePrompt, scanPanelContent } from './battle-view.js';
+import { inspectMote } from './gridviz.js';
 import { breathing, eventElapsed, guardJudgement, guardFeedback, GUARD_WINDOWS, TEACHING_GUARD_WINDOWS } from './timing.js';
 import { formatFidelity } from './metrics.js';
 import { Vfx } from '../art/vfx.js';
@@ -22,6 +24,7 @@ const FALLBACK = {
   firstSnap: 'Watch the values, because a tight range clips and a wide range makes big steps.',
   fizzle: 'That was too noisy, so try a better range, more bits or this spirit’s technique.',
   clipped: 'Orange motes fell outside the range, so they clip to its edges.',
+  clippedPerfect: 'PERFECT fit: tiny clipping stayed within the error budget.',
   perfect: 'That cast had almost no reconstruction error, and PERFECT adds a toy damage bonus!',
   technique: 'TUNE is free, so match the technique to the shape of the essence.',
   lowBytes: 'You are short of bytes, but GUARD recovers 12 B and fewer bits cost less.',
@@ -32,7 +35,7 @@ const FALLBACK = {
 const fmt = value => Number(value.toFixed(3)).toString();
 const cloneLocks = locks => ({ ...locks, ranges: [...(locks.ranges ?? [])], lows: [...(locks.lows ?? [])], highs: [...(locks.highs ?? [])], protected: [...(locks.protected ?? [])] });
 const cloneGear = gear => ({ ...gear, budget: gear.budget ? [...gear.budget] : null });
-const FIRST_GRID = 'White dots are true values and lines are levels, and red tethers show what the snap lost.';
+const FIRST_GRID = COACH.nib.firstSnap;
 // Session-only teaching memory, keyed by the save object without mutating it.
 const guardTaught = new WeakSet();
 
@@ -67,8 +70,6 @@ export class Battle {
       : { hp: this.limits.maxHp, bytes: this.limits.maxBytes, snacks: 3 };
     this.techniques = [...(well?.techniques ?? game.state.techniques ?? [])];
     this.friends = friendKeys(well?.friends ?? game.state.friends ?? []);
-    this.gear = normalizeGear(cloneGear(game.state.gear ?? {}), this.techniques);
-    if (this.techniques.includes('calib')) this.gear.calib = true;
     this.foeHp = this.foe.hp;
     this.bossPhase = 1;
     this.threadMax = this.foe.technique === 'groups' ? [Math.ceil(this.foe.hp / 3), Math.floor(this.foe.hp / 3), Math.floor(this.foe.hp / 3)] : null;
@@ -103,6 +104,7 @@ export class Battle {
     this.game.audio?.setIntensity?.(0);
     this.lastSpell = null;
     this.lastCast = null;
+    this.moteLens = null;
     this.lastDamage = 0;
     this.resultMessages = [];
     this.braced = false;
@@ -121,9 +123,10 @@ export class Battle {
 
   get tuneItems() {
     const items = [];
-    if (this.techniques.includes('bits')) items.push({ key: 'bits', label: 'Bit Dial', value: this.gear.bits + ' BIT', active: true });
+    if (!this.gear.budget && this.techniques.includes('bits')) items.push({ key: 'bits', label: 'Bit Dial', value: this.gear.bits + ' BIT', active: true });
     for (const key of ['zero', 'calib', 'groups', 'spotlight', 'balance', 'budget']) {
-      if (!this.techniques.includes(key)) continue;
+      if (!this.techniques.includes(key) || !supportsTechnique(this.essence, key)) continue;
+      if (key === 'groups' && this.gear.budget) continue; // Each head already has its own ruler.
       const value = key === 'spotlight' ? (this.gear.spotlight ? this.gear.spotlight + ' KEPT' : 'OFF')
         : key === 'budget' ? (this.gear.budget ? this.gear.budget.join('/') : 'OFF') : this.gear[key] ? 'ON' : 'OFF';
       items.push({ key, label: TECHNIQUES[key].name, value, active: Boolean(this.gear[key]) });
@@ -146,18 +149,28 @@ export class Battle {
       : 'Fit your current 4-bit grid around the motes until a Grid Stone unlocks more tools.';
   }
 
+  get replaySpell() {
+    if (this.phase === 'scan' && this.scanPage > 0) return this.lastCast?.spell;
+    return ['snap', 'cast-result', 'result'].includes(this.phase) ? this.lastSpell : null;
+  }
+
+  get displayCost() { return this.replaySpell?.cost ?? this.castCost; }
+
   get gridModel() {
     const last = this.phase === 'scan' && this.scanPage > 0 ? this.lastCast : null;
-    const revealed = Boolean(last) || ['snap', 'cast-result', 'result'].includes(this.phase);
-    const spell = last?.spell ?? (revealed && this.lastSpell ? this.lastSpell : this.preview);
+    const replay = this.replaySpell;
+    const revealed = Boolean(replay);
+    const spell = replay ?? this.preview;
     const essence = last?.essence ?? this.essence;
     const hidden = Boolean(essence.hidden && !revealed);
     const priorRow = this.lastCast?.spell.rows[0];
+    const group = this.phase === 'friends' ? this.assistPlan?.group : this.lockSteps?.[this.lockIndex]?.group;
     return {
       ...spell,
-      view: essence.hidden ? { min: -2.4, max: 2.4 } : spell.view,
+      cost: this.displayCost,
       snap: this.phase === 'snap' ? clamp(this.phaseAge / 0.42) : revealed ? 1 : 0,
-      activeRow: last ? this.scanPage - 1 : this.phase === 'friends' ? this.assistPlan?.group ?? 0 : this.phase === 'budget' ? this.budgetIndex : this.phase === 'cast-result' ? this.inspectRow ?? 0 : Math.max(0, spell.rows.findIndex(row => row.group === (this.lockSteps?.[this.lockIndex]?.group ?? 0))),
+      activeRow: last ? this.scanPage - 1 : this.phase === 'budget' ? this.budgetIndex
+        : this.phase === 'cast-result' ? this.inspectRow ?? 0 : Math.max(0, spell.rows.findIndex(row => row.group === (group ?? 0))),
       hidden, ghosts: this.gear.calib ? essence.ghosts : undefined,
       retainedBracket: essence.hidden && priorRow && !last ? { lo: priorRow.lo, hi: priorRow.hi } : undefined,
       showError: revealed, showCodes: true,
@@ -169,6 +182,14 @@ export class Battle {
       damage: hidden || this.mode === 'duel' ? undefined : spell.damage,
       reducedMotion: this.game.reducedMotion,
     };
+  }
+
+  get spotlightLabel() {
+    if (!this.essence.inputs || this.essence.quantizeInputs || !['balance', 'lock', 'snap', 'cast-result'].includes(this.phase)) return '';
+    const [first, second] = this.locks.protected;
+    const hot = `HOT #${this.hotChannels[0] + 1}`;
+    if (first === undefined) return hot;
+    return `${hot} · KEPT #${first + 1}` + (second === undefined ? '' : `, #${second + 1}`);
   }
 
   get lockLabel() {
@@ -185,7 +206,7 @@ export class Battle {
     if (persisted && (this.game.hasFlag?.(persisted) ?? this.game.state.flags?.includes(persisted))) { this.seen.add(key); return false; }
     let line = key === 'gridReading' ? FIRST_GRID : COACH[this.foeId]?.[key] ?? fallback ?? FALLBACK[key];
     if (!this.techniqueAvailable && ['intro', 'technique', 'fizzle', 'phase2', 'thinThread', 'win'].includes(key)) line = this.availableHint;
-    if (!this.techniqueAvailable && key === 'firstSnap') line = 'Follow a true value to its nearest level, where a short red tether means less error.';
+    if (!this.techniqueAvailable && key === 'firstSnap') line = 'Follow a grid input to its nearest level. A short red tether means less error.';
     if (!this.techniqueAvailable && key === 'clipped') line = 'Orange values escaped the grid, so leave more room when you lock the next range.';
     if (!this.techniqueAvailable && key === 'perfect') line = 'That was a clean reconstruction, and a faithful snap turns the same bytes into more damage.';
     if (!this.techniques.includes('bits') && key === 'lowBytes') line = 'You are short of bytes, but GUARD recovers 12 B and braces for the next hit.';
@@ -201,7 +222,17 @@ export class Battle {
     return true;
   }
   _phase(phase) { this.phase = phase; this.phaseAge = 0; }
-  _refresh() { this.preview = buildSpell(this.essence, this.gear, this.locks, this.limits.power, this.foe.floor); }
+  _refresh({ preview = true } = {}) {
+    const source = preview ? this.planningEssence : this.essence;
+    const spell = buildSpell(source, this.gear, this.locks, this.limits.power, this.foe.floor);
+    // Keep the input labels with this cast even when an assist restores the old gear.
+    if (this.gear.balance) for (const row of spell.rows) row.balanced = true;
+    this.preview = preview && source.hidden ? hiddenPreview(spell) : spell;
+    // Hot Lantern fixes one weight. Price every required slot, but never
+    // select the player's remaining weight on their behalf.
+    this.castCost = preview && this.assistPlan?.channel != null && this.locks.protected.length < this.gear.spotlight
+      ? spellCost(source, this.gear) : spell.cost;
+  }
 
   _beginTurn(first = false) {
     const recharge = this.rules.recharge ?? 4;
@@ -214,8 +245,14 @@ export class Battle {
       : this.species ? createMotifEssence(this.species, this.stats.turns, this.random, this.bossPhase, { successes: this.stats.successes })
       : createEssence(this.foeId, this.stats.turns, this.random, this.bossPhase, { successes: this.stats.successes });
     if (this.mode === 'duel') this.fenPayload = fenBaseline(this.essence);
-    const weights = this.essence.weights ?? this.essence.rows.flatMap(row => row.values);
-    this.salience = weights.map((weight, i) => this.essence.inputs?.length ? Math.max(...this.essence.inputs.map(row => Math.abs(row[i] ?? 0))) : Math.abs(weight));
+    this.planningEssence = planningEssence(this.essence);
+    if (first) {
+      const usable = this.techniques.filter(key => supportsTechnique(this.essence, key));
+      this.gear = normalizeGear(this.game.state.gear, usable);
+      if (this.techniques.includes('calib') && this.essence.hidden) this.gear.calib = true;
+    }
+    this.salience = channelSalience(this.essence);
+    this.hotChannels = Array.from(this.salience.keys()).sort((a, b) => this.salience[b] - this.salience[a] || a - b).slice(0, 2);
     this.locks = this._defaultLocks();
     this.attack = this.mode === 'well' ? this.well.attack(this.stats.turns, this.bossPhase)
       : this.mode === 'duel' ? { name: 'Map flap', telegraph: 'Fen unfolds a map flap, so tap when the rings meet.', hits: [this.foe.power], gaps: [0.85], charge: false }
@@ -235,7 +272,7 @@ export class Battle {
   }
 
   _defaultLocks() {
-    const locks = cloneLocks(defaultLocks(this.essence, this.gear));
+    const locks = defaultLocks(this.planningEssence, this.gear);
     if (this.essence.hidden && this.lastCast) {
       locks.ranges = [...this.lastCast.locks.ranges];
       locks.lows = [...this.lastCast.locks.lows];
@@ -252,11 +289,13 @@ export class Battle {
     const key = item.key;
     if (key === 'bits') this.gear.bits = BIT_CHOICES[(BIT_CHOICES.indexOf(this.gear.bits) + direction + BIT_CHOICES.length) % BIT_CHOICES.length];
     else if (key === 'spotlight') this.gear.spotlight = (this.gear.spotlight + direction + 3) % 3;
-    else if (key === 'budget') this.gear.budget = this.gear.budget ? null : [4, 3, 2];
-    else this.gear[key] = !this.gear[key];
+    else if (key === 'budget') {
+      this.gear.budget = this.gear.budget ? null : [4, 3, 2];
+      this.tuneIndex = this.tuneItems.findIndex(item => item.key === key);
+    } else this.gear[key] = !this.gear[key];
     this._previewDefaults();
     this._sound('menu-move');
-    this._say(TECHNIQUES[key]?.short ?? 'Change the grid, not the true values.');
+    this._say(TECHNIQUES[key].short);
   }
 
   _restoreAssist() {
@@ -278,7 +317,11 @@ export class Battle {
     this._refresh();
     const key = this.friends[this.assistIndex];
     const coaching = (this.game.state.bonds?.[key] ?? 0) >= 3 ? ' ' + ASSISTS[key].coaching : '';
-    this._say(plan.ok ? plan.line + ' Preview ' + this.preview.cost + ' B. Confirm to arm.' + coaching : plan.reason);
+    if (!plan.ok) return this._say(plan.reason);
+    if (this.castCost > this.hero.bytes && !this.preview.packet.heads) {
+      return this._say(`Need ${this.castCost} B; you have ${this.hero.bytes}. GUARD or retune first.`);
+    }
+    this._say(plan.line + ' Preview ' + this.castCost + ' B. Confirm to arm.' + coaching);
   }
 
   _friends() {
@@ -305,9 +348,9 @@ export class Battle {
   }
 
   _startCast() {
-    if (this.preview.cost > this.hero.bytes && !this.gear.budget && !this.armedAssist) {
+    if (this.castCost > this.hero.bytes && !this.preview.packet.heads && !this.armedAssist) {
       this._sound('fizzle');
-      this._say('Need ' + this.preview.cost + ' B; you have ' + this.hero.bytes + '. ' + (this.techniques.includes('bits') ? 'GUARD or choose fewer bits.' : 'GUARD restores 12 B.'));
+      this._say('Need ' + this.castCost + ' B; you have ' + this.hero.bytes + '. ' + (this.techniques.includes('bits') ? 'GUARD or choose fewer bits.' : 'GUARD restores 12 B.'));
       this._coach('lowBytes');
       return;
     }
@@ -319,10 +362,12 @@ export class Battle {
       this._refresh();
     }
     this._sound('cast');
-    const view = this.preview.view;
-    const values = this.essence.rows.flatMap(row => row.values).slice(0, 24);
-    if (!this.essence.hidden) this.game.audio?.glide?.(values.map(v => clamp((v - view.min) / (view.max - view.min || 1))), { duration: 0.25 });
-    if (this.gear.budget) {
+    if (!this.essence.hidden) {
+      const view = this.preview.view;
+      const values = this.essence.rows.flatMap(row => row.values).slice(0, 24);
+      this.game.audio?.glide?.(values.map(v => clamp((v - view.min) / (view.max - view.min || 1))), { duration: 0.25 });
+    }
+    if (this.preview.packet.heads) {
       this.budgetIndex = 0; this._phase('budget');
       this._say('Spend bits where errors matter by comparing each head with the weighted fidelity preview.');
     }
@@ -330,12 +375,12 @@ export class Battle {
   }
 
   _startSpecialLocks() {
-    if (this.gear.spotlight) {
+    if (this.gear.spotlight && this.salience.length) {
       if (this.armedAssist !== 'cinder') this.locks.protected = [];
       if (this.locks.protected.length >= this.gear.spotlight) return this._startBalance();
       this.pickIndex = 0;
       this._phase('spotlight');
-      this._say('Keep ' + this.gear.spotlight + ' weights exact at +3 B each, because hot inputs amplify their errors.');
+      this._say(`Keep ${this.gear.spotlight} ${this.essence.inputs ? 'weight' : 'value'}${this.gear.spotlight === 1 ? '' : 's'} exact at +3 B each.`);
       this._coach('hot');
     } else this._startBalance();
   }
@@ -345,19 +390,19 @@ export class Battle {
       this.breathAge = 0;
       this.locks.alpha = 0.5;
       this._phase('balance');
-      this._say('A shrinks and W grows while raw A×W stays the same, so lock alpha and compare rounded products.');
+      this._say('Balance divides A and multiplies W by the same factor. Lock alpha to compare rounded products.');
     } else this._startRangeLocks();
   }
 
   _startRangeLocks() {
-    this.targets = rangeTargets(this.essence, this.gear, this.locks);
+    this.targets = rangeTargets(this.planningEssence, this.gear, this.locks);
     if (!this.essence.hidden) {
       this.locks.ranges = this.targets.map(target => target.amax || 1);
       this.locks.lows = this.targets.map(target => target.min);
       this.locks.highs = this.targets.map(target => target.max);
     }
     if (this.armedAssist && this.armedAssist !== 'auric') applyAssist(this.armedAssist, this);
-    this.domains = lockDomains(this.essence, this.gear, this.locks);
+    this.domains = lockDomains(this.planningEssence, this.gear, this.locks);
     this.lockSteps = this.targets.flatMap((target, group) => this.gear.zero ? [{ kind: 'lo', group }, { kind: 'hi', group }] : [{ kind: 'r', group }]);
     this.lockSteps = this.lockSteps.filter(step => !this.assistPlan?.completed.some(done => done.kind === step.kind && done.group === step.group));
     this.lockIndex = 0;
@@ -365,8 +410,8 @@ export class Battle {
     this._phase('lock');
     this._refresh();
     if (!this.lockSteps.length) return this._commitCast();
-    if (!this.seen.has('gridReading')) this._say(FIRST_GRID);
-    else if (this.essence.hidden) this._say((this.essence.forecast ?? 'The live wave is hidden.') + ' Both archives stay on the same ruler.');
+    if (this.essence.hidden) this._say(this.essence.forecast ?? 'The live wave is hidden.');
+    else if (!this.seen.has('gridReading')) this._say(FIRST_GRID);
     else this._say('Lock the breathing grid, holding steady to slow it or going back to retune.');
   }
 
@@ -390,7 +435,7 @@ export class Battle {
   }
 
   _commitCast() {
-    this._refresh();
+    this._refresh({ preview: false });
     if (this.preview.cost > this.hero.bytes) {
       this._phase('menu');
       this._say('That packet needs ' + this.preview.cost + ' B. GUARD restores 12 B.');
@@ -453,7 +498,7 @@ export class Battle {
       this.hero.bytes += grant;
       this.vfx.text('First Light +' + grant + ' B charge', this._anchor().x, this._anchor().y, { font: 'body', ms: 700 });
     }
-    const hotChannels = this.salience.map((value, index) => ({ value, index })).sort((a, b) => b.value - a.value || a.index - b.index).slice(0, 2).map(item => item.index);
+    const { hotChannels } = this;
     const protectedChannels = [...this.lastCast.locks.protected];
     const event = { foeId: this.foeId, species: this.species, mode: this.mode, family: this.foe.technique,
       fidelity: spell.fidelity, threadFidelities: spell.threadFidelities, perfect: spell.perfect, fizzle: spell.fizzle,
@@ -465,6 +510,7 @@ export class Battle {
     this.casts.push(event);
     this.game.emit?.('cast', event);
     this._phase('cast-result');
+    this.inspectRow = 0;
     const kind = spell.fizzle ? 'fizzle' : spell.perfect ? 'perfect' : 'hit';
     this._sound(kind);
     if (spell.clippedCount) this._sound('clip');
@@ -485,7 +531,7 @@ export class Battle {
     this._coach('technique', undefined, true);
     if (spell.fizzle) this._coach('fizzle', undefined, true);
     else if (spell.perfect) {
-      if (spell.clippedCount) this._coach('clippedPerfect', 'PERFECT fit: tiny clipping stayed within the error budget.', true);
+      if (spell.clippedCount) this._coach('clippedPerfect', undefined, true);
       else this._coach('perfect', undefined, true);
     } else if (spell.clippedCount && score < 0.95) this._coach('clipped', undefined, true);
     if (this.threadHp && spell.threadDamages?.some(damage => damage === 0)) this._coach('thinThread', 'The thin thread rounded to zero. It needs its own ruler.', true);
@@ -578,7 +624,13 @@ export class Battle {
     this._phase('result');
     const par = GUARDIAN_PAR[this.foeId] ?? motifPar(this.well?.wardenId ?? this.species ?? originSpecies(this.foe.zone));
     const grade = outcome === 'won' && this.mode !== 'duel' ? gradeBattle({ casts: this.casts, beats: this.beats, turns: this.stats.turns, foe: this.foe, par }) : null;
-    this.result = { outcome, mode: this.mode, species: this.species, golden: this.golden, hero: { ...this.hero }, gear: cloneGear(this.gear), guardian: this.guardian, foeId: this.foeId, stats: { ...this.stats }, guardTaught: guardTaught.has(this.game.state),
+    const gear = cloneGear(this.gear);
+    // A campaign result is merged into saved gear. Incompatible controls
+    // weren't offered in this encounter and must not overwrite prior tuning.
+    if (this.mode === 'campaign') {
+      for (const key of this.techniques) if (!supportsTechnique(this.essence, key)) delete gear[key];
+    }
+    this.result = { outcome, mode: this.mode, species: this.species, golden: this.golden, hero: { ...this.hero }, gear, guardian: this.guardian, foeId: this.foeId, stats: { ...this.stats }, guardTaught: guardTaught.has(this.game.state),
       reward: { bytes: outcome === 'won' && this.mode === 'campaign' && !this.guardian ? 6 : 0 }, grade, maxResonance: this.maxResonance, assists: [...this.assistsUsed],
       duel: this.mode === 'duel' ? { accepted: this.duelAccepted, rounds: 3 } : null };
     if (this.mode === 'well') this.result.well = { emergencyUsed: this.emergencyUsed };
@@ -624,49 +676,64 @@ export class Battle {
     }
   }
 
+  _inspectMote(move = 0) {
+    const row = this.lastCast.spell.rows[this.inspectRow];
+    const n = row.values.length;
+    const index = move ? (this.moteLens.index + move + n) % n : undefined;
+    this.moteLens = inspectMote(row, index);
+    this._sound('menu-move');
+    this.game.announce?.(this.moteLens.readout);
+  }
+
   _scan() {
     this.scanPage = 0;
     this._phase('scan');
     this._scanPage();
     this._sound('scan');
-    this._say(this.availableHint);
   }
 
   _scanPage() {
     this.scanScroll = 0;
     if (this.scanPage > 0 && this.lastCast) {
       const spell = this.lastCast.spell;
+      const row = spell.rows[this.scanPage - 1];
+      const advice = spell.fizzle ? 'fizzle' : spell.perfect ? (spell.clippedCount ? 'clippedPerfect' : 'perfect')
+        : spell.clippedCount ? 'clipped' : null;
       this.scanLines = [
-        'Last snap · ' + spell.cost + ' B · ' + this.lastDamage + ' damage',
-        formatFidelity(spell.fidelity) + ' ' + (spell.metric === 'output' ? 'output fidelity' : 'fidelity'),
-        ...spell.rows.map(row => row.label + ': ' + fmt(row.lo) + ' to ' + fmt(row.hi)),
-        spell.clippedCount + ' clipped · red tethers are error',
-        spell.fizzle ? COACH[this.foeId]?.fizzle ?? FALLBACK.fizzle : spell.clippedCount ? COACH[this.foeId]?.clipped ?? FALLBACK.clipped : COACH[this.foeId]?.perfect ?? FALLBACK.perfect,
+        'Last snap · ' + this.resultSummary,
+        row.label + ': ' + fmt(row.lo) + ' to ' + fmt(row.hi),
+        row.clipped.filter(Boolean).length + ' clipped in this row',
         COACH[this.foeId]?.firstSnap ?? FALLBACK.firstSnap,
         COACH[this.foeId]?.technique ?? this.availableHint,
       ];
+      if (advice) this.scanLines.push(COACH[this.foeId]?.[advice] ?? FALLBACK[advice]);
+      this._say('Open the lens to find the largest error in ' + row.label + '.');
       return;
     }
+    this._say(this.availableHint);
     const values = this.essence.hidden ? this.essence.ghosts ?? [] : this.essence.rows.flatMap(row => row.values);
     const rms = Math.sqrt(values.reduce((sum, value) => sum + value * value, 0) / Math.max(1, values.length));
     const outliers = values.filter(value => Math.abs(value) > rms * 2).length;
     if (this.essence.hidden) {
-      const p90 = archive => {
-        const sorted = [...archive].map(Math.abs).sort((a, b) => a - b);
-        return fmt(sorted[Math.floor((sorted.length - 1) * 0.9)] ?? 0);
+      const coverage = archive => {
+        const sorted = archive.map(Math.abs).sort((a, b) => a - b);
+        const radius = sorted[Math.floor((sorted.length - 1) * 0.9)];
+        // The sampled rank is not a percentage: count every tie at either edge.
+        const count = sorted.lastIndexOf(radius) + 1;
+        return `${count}/${sorted.length} (${fmt(100 * count / sorted.length)}%) within ±${fmt(radius)}`;
       };
       this.scanLines = [
         'Live wave hidden. ' + values.length + ' archived values.',
         'Min ' + fmt(Math.min(...values)) + ' · max ' + fmt(Math.max(...values)) + ' · outliers ' + outliers,
-        '90% of past calm values fit within ±' + p90(this.essence.archive.calm) + '.',
-        '90% of past storm values fit within ±' + p90(this.essence.archive.storm) + '.',
+        'Calm: ' + coverage(this.essence.archive.calm),
+        'Storm: ' + coverage(this.essence.archive.storm),
         this.essence.forecast ?? 'Read the forecast before choosing a range.',
       ];
     } else this.scanLines = [
       values.length + ' values · ' + this.essence.rows.length + ' row(s)',
       'Min ' + fmt(Math.min(...values)) + ' · max ' + fmt(Math.max(...values)),
       'Outliers (>2× RMS): ' + outliers,
-      ...(this.essence.inputs ? ['Fidelity compares outputs: sum a×w.', 'Hot channels: ' + this.salience.map((value, index) => ({ value, index })).sort((a, b) => b.value - a.value).slice(0, 2).map(item => item.index + 1).join(', ')] : []),
+      ...(this.essence.inputs ? ['Fidelity compares outputs: sum a×w.', 'Hot channels: ' + this.hotChannels.map(i => i + 1).join(', ')] : []),
       this.availableHint,
     ];
   }
@@ -704,6 +771,29 @@ export class Battle {
         else if (this.resultReleased) { this.result.again = this.resultChoice === 1; this._sound('select'); this.finished = true; }
       }
       return;
+    }
+    if (this.moteLens) {
+      if (cancel || (confirm && this.phase === 'scan')) {
+        if (cancel) { take('cancel'); take('pause'); }
+        if (confirm) take('confirm');
+        this.moteLens = null;
+        this._sound('menu-back');
+        if (this.phase === 'scan' && this.scanPage !== this.inspectRow + 1) {
+          this.scanPage = this.inspectRow + 1;
+          this._scanPage();
+        } else this.game.announce?.(this.message);
+        return;
+      }
+      if (!confirm) {
+        const count = this.lastCast.spell.rows.length;
+        const direction = count > 1 && (input.repeat('left') ? -1 : input.repeat('right') ? 1 : 0);
+        const move = input.repeat('up') ? -1 : input.repeat('down') ? 1 : 0;
+        if (direction) {
+          this.inspectRow = (this.inspectRow + direction + count) % count;
+          this._inspectMote();
+        } else if (move) this._inspectMote(move);
+        return;
+      }
     }
     if (['scan', 'tune', 'friends', 'budget', 'spotlight', 'balance', 'lock'].includes(this.phase) && cancel) { back(); return; }
     if (this.phase === 'menu') {
@@ -750,13 +840,17 @@ export class Battle {
           const ceilings = [20, 24, 28, 32, 40].filter(value => value <= this.hero.bytes);
           if (ceilings.length) this.assistChoice.ceiling = ceilings[(Math.max(0, ceilings.indexOf(this.assistChoice.ceiling ?? 32)) + choiceDirection + ceilings.length) % ceilings.length];
         } else if (['nib', 'chime', 'spindle'].includes(key)) {
-          const count = rangeTargets(this.essence, this.gear, this.locks).length;
+          const count = rangeTargets(this.planningEssence, this.gear, this.locks).length;
           this.assistChoice.group = ((this.assistChoice.group ?? 0) + choiceDirection + count) % count;
         }
         this._assistPreview();
       }
       if (confirm) {
         take('confirm');
+        if (this.assistPlan && this.castCost > this.hero.bytes && !this.preview.packet.heads) {
+          this._sound('fizzle');
+          return this._assistPreview();
+        }
         this.gear = cloneGear(this.assistGear);
         const available = assistAvailability(key, this);
         if (!available.ok) { this._say(available.reason); return; }
@@ -775,30 +869,57 @@ export class Battle {
       return;
     }
     if (this.phase === 'scan') {
-      if (this.lastCast && (input.repeat('left') || input.repeat('right'))) {
+      if (confirm) {
+        take('confirm');
+        if (!this.scanPage) return back();
+        this.inspectRow = this.scanPage - 1;
+        return this._inspectMote();
+      }
+      const direction = input.repeat('left') ? -1 : input.repeat('right') ? 1 : 0;
+      if (this.lastCast && direction) {
         const pages = this.lastCast.spell.rows.length + 1;
-        this.scanPage = (this.scanPage + (input.repeat('right') ? 1 : -1) + pages) % pages;
+        this.scanPage = (this.scanPage + direction + pages) % pages;
         this._scanPage(); this._sound('menu-move');
       }
-      const { rows, capacity } = scanPanelContent(this, battleLayout(this.game.screen ?? { w: 384, h: 216 }, this.foeId));
       const scroll = input.repeat('up') ? -1 : input.repeat('down') ? 1 : 0;
-      if (scroll) { this.scanScroll = clamp(this.scanScroll + scroll, 0, Math.max(0, rows.length - capacity)); this._sound('menu-move'); }
-      if (confirm) { take('confirm'); back(); }
+      if (scroll) {
+        const { rows, capacity } = scanPanelContent(this, battleLayout(this.game.screen ?? { w: 384, h: 216 }, this.foeId));
+        this.scanScroll = clamp(this.scanScroll + scroll, 0, Math.max(0, rows.length - capacity));
+        this._sound('menu-move');
+      }
       return;
     }
     if (this.phase === 'budget') {
       if (input.repeat('up')) { this.budgetIndex = (this.budgetIndex + 2) % 3; this._sound('menu-move'); }
       if (input.repeat('down')) { this.budgetIndex = (this.budgetIndex + 1) % 3; this._sound('menu-move'); }
       const direction = input.repeat('left') ? -1 : input.repeat('right') ? 1 : 0;
-      if (direction) { const i = this.budgetIndex; this.gear.budget[i] = BIT_CHOICES[(BIT_CHOICES.indexOf(this.gear.budget[i]) + direction + 4) % 4]; this._previewDefaults(); this._sound('menu-move'); }
-      if (confirm) { take('confirm'); this._sound('lock'); this._startSpecialLocks(); }
+      if (!direction && !confirm) return;
+      if (direction) {
+        const i = this.budgetIndex;
+        this.gear.budget[i] = BIT_CHOICES[(BIT_CHOICES.indexOf(this.gear.budget[i]) + direction + BIT_CHOICES.length) % BIT_CHOICES.length];
+        this._previewDefaults();
+        this._sound('menu-move');
+      }
+      if (confirm) take('confirm');
+      const { cost } = this.preview;
+      if (cost > this.hero.bytes) {
+        if (confirm) this._sound('fizzle');
+        this._say(`Need ${cost} B; you have ${this.hero.bytes}. Lower a head's bits or go back to GUARD.`);
+      } else if (confirm) {
+        this._sound('lock');
+        this._startSpecialLocks();
+      } else this._say(`This ${cost} B packet fits. ${this.hero.bytes - cost} B left after casting.`);
       return;
     }
     if (this.phase === 'spotlight') {
       const direction = input.repeat('left') ? -1 : input.repeat('right') ? 1 : input.repeat('up') ? -8 : input.repeat('down') ? 8 : 0;
       if (direction) { this.pickIndex = (this.pickIndex + direction + this.salience.length) % this.salience.length; this._sound('menu-move'); }
       if (confirm) {
-        take('confirm'); this._sound('lock');
+        take('confirm');
+        if (this.pickIndex === this.assistPlan?.channel) {
+          return this._say(`Hot Lantern locked channel ${this.pickIndex + 1}. Choose another weight.`);
+        }
+        this._sound('lock');
         const at = this.locks.protected.indexOf(this.pickIndex);
         if (at >= 0) this.locks.protected.splice(at, 1); else this.locks.protected.push(this.pickIndex);
         this._refresh();
@@ -820,13 +941,21 @@ export class Battle {
     }
     if (this.phase === 'snap') { this.phaseAge += dt * (speed - 1); if (this.phaseAge >= 0.5) this._castResult(); return; }
     if (this.phase === 'cast-result') {
+      // A held direction from the previous screen must not open or re-open the lens.
+      if (input.pressed('up') || input.pressed('down')) {
+        this.resultRetained = true;
+        return this._inspectMote();
+      }
+      const count = this.lastSpell.rows.length;
       const direction = input.repeat('left') ? -1 : input.repeat('right') ? 1 : 0;
-      if (direction) {
-        this.inspectRow = ((this.inspectRow ?? 0) + direction + this.lastSpell.rows.length) % this.lastSpell.rows.length;
-        this.resultRetained = true; this._sound('menu-move');
+      if (count > 1 && direction) {
+        this.inspectRow = (this.inspectRow + direction + count) % count;
+        this.resultRetained = true;
+        this._sound('menu-move');
       }
       if (!this.resultRetained) this.phaseAge += dt * (speed - 1);
-      if ((confirm && this.phaseAge >= 0.25) || (!this.resultRetained && this.phaseAge >= 1.4)) {
+      if ((confirm && (this.moteLens || this.phaseAge >= 0.25)) || (!this.resultRetained && this.phaseAge >= 1.4)) {
+        this.moteLens = null;
         if (confirm) { take('confirm'); this._sound('select'); }
         if (this.resultMessages.length) { this._say(this.resultMessages.shift()); this.phaseAge = 0; }
         else this._startEnemy();
@@ -861,10 +990,13 @@ export class Battle {
   draw(ctx, screen, t) { drawBattleView(ctx, screen, this, t); }
 
   describe() {
-    return 'Foe ' + this.foeId + '. Mode ' + this.mode + '. Resonance ' + this.resonance + '/4. Assist ' + (this.armedAssist ?? (this.phase === 'friends' ? this.friends[this.assistIndex] + ' preview' : 'none')) + '. Assists spent ' + this.assistsUsed.join(',') + (this.mode === 'duel' ? '. Duel round ' + this.duelAccepted + '/3' : '') + '. Phase ' + this.phase + '. Foe HP ' + this.foeHp + '/' + this.foe.hp + '. Hero HP ' + this.hero.hp + '. Bytes ' + this.hero.bytes + '. Cost ' + this.preview.cost + '. Menu ' + COMMANDS[this.menu]
+    const spotlight = this.spotlightLabel;
+    return 'Foe ' + this.foeId + '. Mode ' + this.mode + '. Resonance ' + this.resonance + '/4. Assist ' + (this.armedAssist ?? (this.phase === 'friends' ? this.friends[this.assistIndex] + ' preview' : 'none')) + '. Assists spent ' + this.assistsUsed.join(',') + (this.mode === 'duel' ? '. Duel round ' + this.duelAccepted + '/3' : '') + '. Phase ' + this.phase + '. Foe HP ' + this.foeHp + '/' + this.foe.hp + '. Hero HP ' + this.hero.hp + '. Bytes ' + this.hero.bytes + '. Cost ' + this.displayCost + '. Menu ' + COMMANDS[this.menu]
       + (this.phase === 'lock' ? '. Lock ' + this.lockLabel : '')
+      + (spotlight ? '. ' + spotlight : '')
       + (this.phase === 'guard' ? '. Hit ' + (this.hitIndex + 1) + '/' + this.attack.hits.length : '')
       + (this.lastSpell ? '. Last fidelity ' + this.lastSpell.fidelity.toFixed(3) + '. Damage ' + this.lastDamage : '')
-      + (this.result ? '. Result ' + this.result.outcome : '') + '. ' + this.message.replaceAll('*', '');
+      + (this.result ? '. Result ' + this.result.outcome : '') + '. ' + (this.moteLens?.readout ?? this.message.replaceAll('*', ''))
+      + (this.phase === 'cast-result' || this.phase === 'scan' ? ' ' + battlePrompt(this) : '');
   }
 }

@@ -133,9 +133,7 @@ test('coach technique hints refer to the matching zone mechanic', () => {
 });
 
 test('first-grid and PERFECT copy explain reconstruction without claiming lossless snaps', () => {
-  const first = 'White dots are true values and lines are levels, and red tethers show what the snap lost.';
-  assert.equal(COACH.nib.firstSnap, first);
-  assert.equal(COACH['static-0'].firstSnap, first);
+  for (const id of ['nib', 'static-0']) assert.match(COACH[id].firstSnap, /grid inputs.*levels.*error/);
   assert.match(COACH.nib.perfect, /at least 98\.5% fidelity, not lossless/);
   for (const [id, coach] of Object.entries(COACH)) {
     assert.match(coach.clippedPerfect, /PERFECT.*tiny clipping.*error budget/, id);
@@ -158,7 +156,7 @@ test('calibration copy keeps past regimes, a fixed ruler and uncertain future in
   assert.match(copy, /past calm and storm waves/);
   assert.match(copy, /fixed ±2\.4 ruler.*last lock stays visible/);
   assert.match(copy, /tighter range for calm.*wider one for storms.*steps coarser/);
-  assert.match(copy, /90% of past calm values fit.*not a guarantee/);
+  assert.match(copy, /past samples.*not a guarantee/);
   assert.match(COACH.brine.technique, /both past regimes.*choose the range, not the ruler/);
   assert.doesNotMatch(COACH.brine.perfect, /Good forecast/);
   assert.match(COACH.chime.technique, /4 bits.*Zero-Shift.*16 codes/);
@@ -218,6 +216,8 @@ test('Bit Budget copy points to SNAP, not TUNE, for individual head bit controls
     press(battle, 'right');
     assert.equal(battle.phase, 'tune');
     assert.deepEqual(battle.gear.budget, [4, 3, 2]);
+    assert.equal(battle.tuneItems[battle.tuneIndex].key, 'budget');
+    assert.ok(!battle.tuneItems.some(item => ['bits', 'groups'].includes(item.key)));
     press(battle, 'cancel');
     command(battle, 'SNAP');
     assert.equal(battle.phase, 'budget');
@@ -226,6 +226,9 @@ test('Bit Budget copy points to SNAP, not TUNE, for individual head bit controls
     press(battle, 'down');
     press(battle, 'left');
     assert.deepEqual(battle.gear.budget, [8, 2, 2], 'SNAP can select and edit a different head');
+    assert.deepEqual(battle.preview.rows.map(row => row.bits), [8, 2, 2]);
+    assert.equal(battle.preview.cost, 28);
+    assert.deepEqual(battle.preview.packet.heads.map(head => head.total), [16, 6, 6]);
   }
   assert.match(plain(LESSONS.budget.lines.join(' ')), /Bit Budget.*TUNE, then SNAP to choose each head/);
 });
